@@ -538,15 +538,15 @@ await t('P11 receipt numbering by Lagos year, gapless, with a tamper check on th
     const pay = await rec(ACCT, key, k, 1000000, ref);
     return (await sup(OWNER, 'select confirm_core($1::uuid, $2::jsonb, $3, $4::timestamptz) as r', [pay, alloc([inv, 1000000]), 'Bank alert seen', iso]))[0].r;
   };
-  const before2027 = await receiptCounter(2027);
-  assert.equal(before2027, 0);
-  const a = await at('2026-12-31T23:30:00Z', 'NIP-Y-1', 'y1');        // 00:30 on 1 Jan 2027 in Lagos
-  assert.equal(a.receipt_number, 'RCP-2027-0001');
-  assert.equal((await q('select issue_date::text as d from documents where id = $1', [a.receipt_id]))[0].d, '2027-01-01');
-  const b = await at('2027-12-31T22:59:59Z', 'NIP-Y-2', 'y2');        // 23:59:59 on 31 Dec 2027 in Lagos
-  assert.equal(b.receipt_number, 'RCP-2027-0002');
-  const c = await at('2027-12-31T23:00:00Z', 'NIP-Y-3', 'y3');        // 00:00 on 1 Jan 2028 in Lagos
-  assert.equal(c.receipt_number, 'RCP-2028-0001');
+  const Y1 = YEAR + 1, Y2 = YEAR + 2, n4 = (n) => String(n).padStart(4, '0');
+  const p1 = await receiptCounter(Y1); const p2 = await receiptCounter(Y2);                           // relative to what exists, never a fixed year
+  const a = await at(`${YEAR}-12-31T23:30:00Z`, 'NIP-Y-1', 'y1');                                    // 00:30 on 1 Jan of the next year in Lagos
+  assert.equal(a.receipt_number, `RCP-${Y1}-${n4(p1 + 1)}`);
+  assert.equal((await q('select issue_date::text as d from documents where id = $1', [a.receipt_id]))[0].d, `${Y1}-01-01`);
+  const b = await at(`${Y1}-12-31T22:59:59Z`, 'NIP-Y-2', 'y2');                                      // 23:59:59 on 31 Dec in Lagos
+  assert.equal(b.receipt_number, `RCP-${Y1}-${n4(p1 + 2)}`);
+  const c = await at(`${Y1}-12-31T23:00:00Z`, 'NIP-Y-3', 'y3');                                      // 00:00 on 1 Jan the year after
+  assert.equal(c.receipt_number, `RCP-${Y2}-${n4(p2 + 1)}`);
   assert.equal(await receiptCounter(), receipts);                       // the current year's counter is untouched
 
   // Every receipt hash links to the one before it, recomputed here in JavaScript.
