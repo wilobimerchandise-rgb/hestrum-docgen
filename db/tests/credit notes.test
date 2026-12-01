@@ -305,14 +305,15 @@ await t('C6 idempotency: the same key returns the original credit note; a change
 await t('C7 numbering by Lagos year, own sequence, hash chain verified in JavaScript, tampering detected', async () => {
   const inv = await mkInvoice(K, '1000', '9000000');
   const at = async (iso, key) => (await sup(OWNER, 'select issue_credit_core($1, $2::uuid, $3::jsonb, $4, $5::timestamptz) as r', [key, inv, one(100000), 'Year test', iso]))[0].r;
-  assert.equal(await noteCounter(2027), 0);
-  const a = await at('2026-12-31T23:30:00Z', 'y1');                                                   // 00:30 on 1 Jan 2027 in Lagos
-  assert.equal(a.number, 'CRN-2027-0001');
-  assert.equal((await q('select issue_date::text as d, number_year from documents where id = $1', [a.credit_note_id]))[0].d, '2027-01-01');
-  const b = await at('2027-12-31T22:59:59Z', 'y2');
-  assert.equal(b.number, 'CRN-2027-0002');
-  const c = await at('2027-12-31T23:00:00Z', 'y3');
-  assert.equal(c.number, 'CRN-2028-0001');
+  const Y1 = YEAR + 1, Y2 = YEAR + 2, n4 = (n) => String(n).padStart(4, '0');
+  const p1 = await noteCounter(Y1); const p2 = await noteCounter(Y2);                                  // relative to what exists, never a fixed year
+  const a = await at(`${YEAR}-12-31T23:30:00Z`, 'y1');                                                // 00:30 on 1 Jan of the next year in Lagos
+  assert.equal(a.number, `CRN-${Y1}-${n4(p1 + 1)}`);
+  assert.equal((await q('select issue_date::text as d, number_year from documents where id = $1', [a.credit_note_id]))[0].d, `${Y1}-01-01`);
+  const b = await at(`${Y1}-12-31T22:59:59Z`, 'y2');
+  assert.equal(b.number, `CRN-${Y1}-${n4(p1 + 2)}`);
+  const c = await at(`${Y1}-12-31T23:00:00Z`, 'y3');
+  assert.equal(c.number, `CRN-${Y2}-${n4(p2 + 1)}`);
   assert.equal(await noteCounter(), notes);                                                           // this year's counter untouched
   assert.equal((await q("select count(*)::int as n from document_counters where doc_type = 'invoice'"))[0].n >= 1, true);
   const rows = await q('select chain_seq, prev_hash, snapshot_hash, snapshot::text as s from documents where chain_seq is not null order by chain_seq');
