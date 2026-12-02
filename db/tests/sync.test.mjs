@@ -421,7 +421,7 @@ await t('N10 input validation: unknown device, kind, key, nonce, payload and tim
   const before = await counts();
   const call = (over) => sync(over.dev ?? dev, 'kind' in over ? over.kind : 'waybill.issue', over.payload ?? { document_id: d }, over);
   await assert.rejects(() => call({ dev: GHOST }), /DEVICE_UNKNOWN/);
-  await assert.rejects(() => call({ kind: 'invoice.issue' }), /KIND_INVALID/);
+  await assert.rejects(() => call({ kind: 'quote.issue' }), /KIND_INVALID/);
   await assert.rejects(() => call({ kind: null }), /KIND_INVALID/);
   await assert.rejects(() => call({ k: 'short' }), /IDEMPOTENCY_KEY_INVALID/);
   await assert.rejects(() => call({ k: null }), /IDEMPOTENCY_KEY_INVALID/);
