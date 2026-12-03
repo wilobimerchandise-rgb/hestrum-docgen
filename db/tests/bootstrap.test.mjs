@@ -31,8 +31,8 @@ await t('B1 the README has exactly one SQL block, with both placeholders, and me
   }
   const pkg = JSON.parse(fs.readFileSync(new URL('package.json', root), 'utf8'));
   for (const f of fs.readdirSync(new URL('db/tests/', root)).filter((x) => x.endsWith('.test.mjs'))) assert.ok(pkg.scripts['test:sql'].includes(f), `package.json test:sql does not run ${f}`);
-  assert.match(readme, /0000.*to.*`?0019`?/);                                                                         // the stated range matches the last migration
-  assert.equal(fs.readdirSync(new URL('db/migrations/', root)).sort().at(-1).slice(0, 4), '0019');
+  assert.match(readme, /0000.*to.*`?0020`?/);                                                                         // the stated range matches the last migration
+  assert.equal(fs.readdirSync(new URL('db/migrations/', root)).sort().at(-1).slice(0, 4), '0020');
 });
 
 await db.exec(`
