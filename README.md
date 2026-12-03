@@ -29,10 +29,11 @@ The screens, the render worker program and the edge functions are not in this re
 | `db/migrations/0017_notifications.sql` | Email outbox, subscription reminders (30, 7, 1 days), owner alert emails and inbox, in-app banner | 9.4, 10.4 |
 | `db/migrations/0018_document_list.sql` | List and search of quotations, invoices, receipts and credit notes, with derived balance, payment state and overdue | 7 (document screens) |
 | `db/migrations/0019_reports.sql` | Owner dashboard numbers, receivables ageing with top customers, collections (capability reports.view) | roles table, Owner dashboard and Reports screens |
+| `db/migrations/0020_grants_hardening.sql` | Closes permissions Supabase leaves open by default (anonymous access to subscription helpers, the fee, a view, sequences) and closes the defaults for new objects | 9 (security) |
 | `db/tests/*.test.mjs` | One SQL test file per migration area; they run every migration in an in-memory Postgres (PGlite). `bootstrap.test.mjs` runs the bootstrap block from this README | Appendix B |
 | `.github/workflows/ci.yml` | Runs `npm test` on every push and pull request | |
 
-Test files: `subscription`, `roles`, `money_sql`, `issue`, `drafts`, `payments`, `credit_notes`, `waybills`, `settings`, `export`, `sharing`, `render`, `sync`, `sync_invoice`, `preview`, `waybill_list`, `notifications`, `document_list`, `reports`, `bootstrap`.
+Test files: `subscription`, `roles`, `money_sql`, `issue`, `drafts`, `payments`, `credit_notes`, `waybills`, `settings`, `export`, `sharing`, `render`, `sync`, `sync_invoice`, `preview`, `waybill_list`, `notifications`, `document_list`, `reports`, `grants`, `bootstrap`.
 
 ## Requirements
 
@@ -50,7 +51,7 @@ Single parts: `npm run typecheck`, `npm run test:money`, `npm run test:sql`. One
 
 ## Apply the migrations
 
-Run every file in `db/migrations/` in name order, once, on an empty Supabase project: `0000` to `0019`.
+Run every file in `db/migrations/` in name order, once, on an empty Supabase project: `0000` to `0020`. Run them as the `postgres` role (the SQL Editor does): migration `0020` sets default privileges for objects that role creates later.
 Never edit a migration that has been applied; add a new numbered file instead.
 The migrations were tested on PGlite only, not yet on a hosted Supabase project. Apply them to a new project first and run the bootstrap below.
 
