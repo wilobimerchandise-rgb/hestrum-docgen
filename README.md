@@ -9,6 +9,7 @@ The screens, the render worker program and the edge functions are not in this re
 | Path | What it is | Playbook |
 | --- | --- | --- |
 | `src/money.ts`, `src/money.test.ts` | Money engine: integer kobo, basis points, quantity in thousandths, one rounding rule. Golden vectors G1 to G7, a 5,000-case property test | Section 8 |
+| `src/email/worker.ts`, `src/email/db.ts`, `src/email/worker.test.ts` | The email sender: sends the queued outbox messages, records the result, retries on the database's ladder; plus the job that queues reminders and alert emails. Provider-independent (mail provider, Owner address lookup and database are passed in) | 9.4, 10.4 |
 | `db/migrations/0000_profiles.sql` | Staff profiles, exactly one active Owner | 10.1 |
 | `db/migrations/0001_subscription.sql` | Annual-only subscription, access mode derived from dates, hidden Developer functions, maintenance log | 9, Appendix B |
 | `db/migrations/0002_roles_audit.sql` | Capability catalogue, roles, caps, four-eyes, fresh MFA, audit log | 10.1 |
@@ -46,8 +47,8 @@ npm install
 npm test
 ```
 
-`npm test` runs the type check, the money tests, then the SQL tests. It must exit with code 0.
-Single parts: `npm run typecheck`, `npm run test:money`, `npm run test:sql`. One file: `node db/tests/sync.test.mjs`.
+`npm test` runs the type check, the money tests, the email sender tests, then the SQL tests. It must exit with code 0.
+Single parts: `npm run typecheck`, `npm run test:money`, `npm run test:email`, `npm run test:sql`. One file: `node db/tests/sync.test.mjs`.
 
 ## Apply the migrations
 
@@ -95,10 +96,23 @@ To use them, the Developer gives each a login and a long random password in the 
 never in the repository: `alter role render_worker with login password '...';`, `alter role sync_service with login password '...';` and `alter role email_worker with login password '...';`.
 Whether the hosted pooler accepts these custom roles has not been tested here.
 
+## The email sender
+
+`src/email/worker.ts` exports `tick(deps)`, the whole job in one call. Run it every 5 minutes: it queues due subscription reminders and owner-alert emails (the database deduplicates, so running often is safe), then sends the queue in rounds of 10 messages.
+It connects as the `email_worker` role only (never the service key) and can call only the five outbox functions.
+
+- A message is marked sent only after the provider accepted it, and is never marked failed once it was accepted. Every send carries the fixed idempotency key `email-outbox-<id>`; a provider that honours that key will not deliver a message twice even if the program crashes between sending and recording.
+- Each send times out after 20 seconds, so a full batch finishes inside the database's 5 minute lease.
+- The Owner address is checked before use (one plain address; no line breaks, lists or display names), and subjects lose line breaks, so a header can never be injected.
+- Logs contain ids and outcomes only, never an address, a subject or a body.
+- `tick` returns `ok: false` when a message was sent but could not be recorded, or when queueing failed, and throws when the database cannot be reached, so the scheduler sees the run fail.
+
+The program is passed three things: the database (`pgStore(client)` over a connection as `email_worker`), the Owner address lookup (`staticDirectory(address)` is provided), and the mail provider (`Mailer`: one `send` function). The mail provider and the entry point that wires these together are not written yet because the playbook does not name a provider.
+
 ## Not built yet
 
-The render worker program, the edge functions (signed PDF links, share page, device-signature check, lease signing), the screens (React PWA),
-the email sender program that calls the outbox functions (the outbox itself is built), the daily scheduler that calls them, the retention setting, the signature, stamp and logo handling, and the two-connection concurrency test
+The mail provider adapter and the entry point that runs `tick` (the playbook names no email provider), the render worker program, the edge functions (signed PDF links, share page, device-signature check, lease signing), the screens (React PWA),
+the retention setting, the signature, stamp and logo handling, and the two-connection concurrency test
 (the in-memory database used by the tests has a single connection, so row-locking under real concurrency is untested).
 
 ## Rules this code follows
