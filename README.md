@@ -2,7 +2,7 @@
 
 Quotations, invoices, receipts, credit notes and waybills for Hestrum Projects & Services Limited.
 Built step by step from the Hestrum DocGen Expert Prompt Playbook v6.0. This repository holds the tested database core and money engine so far.
-The screens, the PDF engine and templates, and the edge functions are not in this repository yet (see "Not built yet").
+The screens, the PDF engine program and the edge functions are not in this repository yet (see "Not built yet").
 
 ## What is in the repository
 
@@ -11,6 +11,7 @@ The screens, the PDF engine and templates, and the edge functions are not in thi
 | `src/money.ts`, `src/money.test.ts` | Money engine: integer kobo, basis points, quantity in thousandths, one rounding rule. Golden vectors G1 to G7, a 5,000-case property test | Section 8 |
 | `src/email/worker.ts`, `src/email/db.ts`, `src/email/worker.test.ts` | The email sender: sends the queued outbox messages, records the result, retries on the database's ladder; plus the job that queues reminders and alert emails. Provider-independent (mail provider, Owner address lookup and database are passed in) | 9.4, 10.4 |
 | `src/render/worker.ts`, `src/render/db.ts`, `src/render/worker.test.ts` | The PDF worker: claims render and preview jobs, has the PDF drawn, checks the result, stores it, and records it through the database. The PDF engine and the file storage are passed in | 7.3, 7.4, 10.5 |
+| `src/render/template.ts`, `src/render/words.ts`, `src/render/template.test.ts` | The document template: turns an issued snapshot or a draft preview payload into the A4 page (HTML) and the page footer for the PDF engine; amount in words | 7.6, 7.9, 11.5, 11.5a |
 | `db/migrations/0000_profiles.sql` | Staff profiles, exactly one active Owner | 10.1 |
 | `db/migrations/0001_subscription.sql` | Annual-only subscription, access mode derived from dates, hidden Developer functions, maintenance log | 9, Appendix B |
 | `db/migrations/0002_roles_audit.sql` | Capability catalogue, roles, caps, four-eyes, fresh MFA, audit log | 10.1 |
@@ -126,9 +127,23 @@ Order of work: issued-document PDFs first, then draft previews (at most 20 jobs 
 The program is passed: the database (`pgStore(client)` over a connection as `render_worker`), the PDF engine (`Engine.draw`: snapshot in, PDF bytes, page count and text out) and the file storage (`Storage.put`, `Storage.remove`).
 The playbook leaves the PDF engine and the host open ("worker decision" in section 12), so neither is written yet.
 
+## The document template
+
+`renderPage({ kind, documentType, data }, theme)` in `src/render/template.ts` returns `{ html, footer }` for the PDF engine to print. It draws the invoice, quotation, receipt, credit note and waybill from the snapshot exactly as the database froze it (`kind: 'issued'`), or an invoice or quotation from a draft preview payload (`kind: 'preview'`, with the DRAFT watermark and no number).
+
+- Every text from the snapshot is escaped, and the page carries a policy that allows no scripts, no network and no frames.
+- Item tables and totals are fully bordered grids: collapsed borders, a repeating header, rows that never split, a thick totals grid kept together. Text is never smaller than 9 pt (8 pt only in the footer).
+- Money is only formatted, never calculated: whole-kobo digit strings in, text out. A value that is not digits, a missing field or a wrong type throws `TEMPLATE_DATA_INVALID`, so the job fails visibly.
+- Nothing depends on the clock, so the same snapshot always gives the same text (a re-render is checked by its text).
+- The waybill carries no money anywhere. Its quantities are grouped by unit.
+- The footer carries "Prepared by", the issue date, a thank-you line, the optional credit line and "Page X of Y" (the engine fills the page numbers).
+- The brand colours (`#RRGGBB`) and the credit line text are passed in as `theme`; the playbook gives neither a value.
+
+Known gaps: the footer shows the issue date but not the issue time, because the snapshot stores only the date; the discount row shows the amount but not its percentage, because the snapshot stores only the amount.
+
 ## Not built yet
 
-The mail provider adapter and the entry point that runs `tick` (the playbook names no email provider), the PDF engine and document templates, the file storage adapter and the entry point that runs the render worker, the edge functions (signed PDF links, share page, device-signature check, lease signing), the screens (React PWA),
+The mail provider adapter and the entry point that runs `tick` (the playbook names no email provider), the PDF engine itself (the program that prints the page), the logo, the authorised signature box and the stamp box (playbook 11.11), the CANCELLED watermark (the worker passes only the snapshot, not the status), the file storage adapter and the entry point that runs the render worker, the edge functions (signed PDF links, share page, device-signature check, lease signing), the screens (React PWA),
 the retention setting, the signature, stamp and logo handling, and the two-connection concurrency test
 (the in-memory database used by the tests has a single connection, so row-locking under real concurrency is untested).
 
