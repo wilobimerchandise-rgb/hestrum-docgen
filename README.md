@@ -2,7 +2,7 @@
 
 Quotations, invoices, receipts, credit notes and waybills for Hestrum Projects & Services Limited.
 Built step by step from the Hestrum DocGen Expert Prompt Playbook v6.0. This repository holds the tested database core and money engine so far.
-The screens, the render worker program and the edge functions are not in this repository yet (see "Not built yet").
+The screens, the PDF engine and templates, and the edge functions are not in this repository yet (see "Not built yet").
 
 ## What is in the repository
 
@@ -10,6 +10,7 @@ The screens, the render worker program and the edge functions are not in this re
 | --- | --- | --- |
 | `src/money.ts`, `src/money.test.ts` | Money engine: integer kobo, basis points, quantity in thousandths, one rounding rule. Golden vectors G1 to G7, a 5,000-case property test | Section 8 |
 | `src/email/worker.ts`, `src/email/db.ts`, `src/email/worker.test.ts` | The email sender: sends the queued outbox messages, records the result, retries on the database's ladder; plus the job that queues reminders and alert emails. Provider-independent (mail provider, Owner address lookup and database are passed in) | 9.4, 10.4 |
+| `src/render/worker.ts`, `src/render/db.ts`, `src/render/worker.test.ts` | The PDF worker: claims render and preview jobs, has the PDF drawn, checks the result, stores it, and records it through the database. The PDF engine and the file storage are passed in | 7.3, 7.4, 10.5 |
 | `db/migrations/0000_profiles.sql` | Staff profiles, exactly one active Owner | 10.1 |
 | `db/migrations/0001_subscription.sql` | Annual-only subscription, access mode derived from dates, hidden Developer functions, maintenance log | 9, Appendix B |
 | `db/migrations/0002_roles_audit.sql` | Capability catalogue, roles, caps, four-eyes, fresh MFA, audit log | 10.1 |
@@ -47,8 +48,8 @@ npm install
 npm test
 ```
 
-`npm test` runs the type check, the money tests, the email sender tests, then the SQL tests. It must exit with code 0.
-Single parts: `npm run typecheck`, `npm run test:money`, `npm run test:email`, `npm run test:sql`. One file: `node db/tests/sync.test.mjs`.
+`npm test` runs the type check, the money tests, the email sender tests, the render worker tests, then the SQL tests. It must exit with code 0.
+Single parts: `npm run typecheck`, `npm run test:money`, `npm run test:email`, `npm run test:render`, `npm run test:sql`. One file: `node db/tests/sync.test.mjs`.
 
 ## Apply the migrations
 
@@ -109,9 +110,25 @@ It connects as the `email_worker` role only (never the service key) and can call
 
 The program is passed three things: the database (`pgStore(client)` over a connection as `email_worker`), the Owner address lookup (`staticDirectory(address)` is provided), and the mail provider (`Mailer`: one `send` function). The mail provider and the entry point that wires these together are not written yet because the playbook does not name a provider.
 
+## The render worker
+
+`src/render/worker.ts` exports `run(deps)`, the whole job in one call. Run it every minute or so. It connects as the `render_worker` role only (never the service key) and can call only the eight render and preview functions.
+Order of work: issued-document PDFs first, then draft previews (at most 20 jobs per run), then the stuck-job check, then the removal of expired preview files.
+
+- A PDF is checked before it is stored: it must start with `%PDF-`, be at most 15 MiB, have 1 to 200 pages, and come with its extracted text. The path is `pdf/<document>/<job>-<attempt>.pdf`, so a retry never overwrites an earlier file (storage must refuse to overwrite).
+- A job is drawn only within its database lease (5 minutes, timed from when the claim arrived on this machine). Drawing times out after 90 seconds or when the lease is nearly gone.
+- If the database refuses the result (job taken over, stale snapshot), the stored file is removed again (3 tries), and the job is failed with the reason, except when the lease was lost, which is left to the new owner of the job.
+- The first PDF of a document becomes the document's PDF. Later renders are verified by page count and extracted text, never byte for byte, and a mismatch raises an alert in the database.
+- The sweep can only ever remove files named `preview/<document>/<job>.pdf`; any other path in the database answer is refused, so an issued PDF can never be deleted by it.
+- Logs contain ids and outcomes only, never names, amounts or snapshot content.
+- `run` returns `ok: false` when a result could not be recorded or a check or sweep failed, and throws when the database cannot be reached.
+
+The program is passed: the database (`pgStore(client)` over a connection as `render_worker`), the PDF engine (`Engine.draw`: snapshot in, PDF bytes, page count and text out) and the file storage (`Storage.put`, `Storage.remove`).
+The playbook leaves the PDF engine and the host open ("worker decision" in section 12), so neither is written yet.
+
 ## Not built yet
 
-The mail provider adapter and the entry point that runs `tick` (the playbook names no email provider), the render worker program, the edge functions (signed PDF links, share page, device-signature check, lease signing), the screens (React PWA),
+The mail provider adapter and the entry point that runs `tick` (the playbook names no email provider), the PDF engine and document templates, the file storage adapter and the entry point that runs the render worker, the edge functions (signed PDF links, share page, device-signature check, lease signing), the screens (React PWA),
 the retention setting, the signature, stamp and logo handling, and the two-connection concurrency test
 (the in-memory database used by the tests has a single connection, so row-locking under real concurrency is untested).
 
