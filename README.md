@@ -13,6 +13,7 @@ The screens, the PDF engine program and the edge functions are not in this repos
 | `src/render/worker.ts`, `src/render/db.ts`, `src/render/worker.test.ts` | The PDF worker: claims render and preview jobs, has the PDF drawn, checks the result, stores it, and records it through the database. The PDF engine and the file storage are passed in | 7.3, 7.4, 10.5 |
 | `src/render/template.ts`, `src/render/words.ts`, `src/render/template.test.ts` | The document template: turns an issued snapshot or a draft preview payload into the A4 page (HTML) and the page footer for the PDF engine; amount in words | 7.6, 7.9, 11.5, 11.5a |
 | `src/render/engine.ts`, `src/render/engine.test.ts` | The PDF engine: prints the template's page in a locked-down headless Chromium with Inter embedded, and reads the finished PDF back for its page count and text | 7.3, 7.4 |
+| `src/render/storage.ts`, `src/render/main.ts`, `src/render/main.test.ts` | The program that runs the render worker once and exits: settings from environment variables, connection as `render_worker`, the PDF engine, and file storage on Supabase Storage | 7.3, 7.4, 10.5 |
 | `db/migrations/0000_profiles.sql` | Staff profiles, exactly one active Owner | 10.1 |
 | `db/migrations/0001_subscription.sql` | Annual-only subscription, access mode derived from dates, hidden Developer functions, maintenance log | 9, Appendix B |
 | `db/migrations/0002_roles_audit.sql` | Capability catalogue, roles, caps, four-eyes, fresh MFA, audit log | 10.1 |
@@ -55,7 +56,7 @@ npm install
 npm test
 ```
 
-`npm test` runs the type check, the money tests, the email sender tests, the render worker and template tests, the PDF engine tests (real browser), then the SQL tests. It must exit with code 0.
+`npm test` runs the type check, the money tests, the email sender tests, the render worker and template tests, the PDF engine and render program tests (real browser), then the SQL tests. It must exit with code 0.
 Single parts: `npm run typecheck`, `npm run test:money`, `npm run test:email`, `npm run test:render`, `npm run test:engine`, `npm run test:sql`. One file: `node db/tests/sync.test.mjs`.
 
 ## Apply the migrations
@@ -160,9 +161,32 @@ Known gaps: the footer shows the issue date but not the issue time, because the 
 
 The theme (`brand`, `brandLight` as `#RRGGBB`, and `creditText`) is passed in because the playbook gives no values for them.
 
+## Running the render worker
+
+`node src/render/main.ts` runs the worker once and exits. Start it from any scheduler about every minute (a cron job, a platform scheduler). Each run is safe to overlap with another: the database hands every job to one worker only.
+It needs the Chromium browser (`npx playwright install chromium`) and these environment variables. Keep their values in the host's secret store, never in the repository:
+
+| Variable | Meaning |
+|---|---|
+| `RENDER_DATABASE_URL` | `postgres://` address, logged in as the `render_worker` role (see "Service roles"). The program refuses to run as any other role |
+| `SUPABASE_URL` | The project address, `https://<project>.supabase.co` |
+| `STORAGE_TOKEN` | The token used to write PDFs to the bucket |
+| `STORAGE_BUCKET` | The name of the private bucket (it must already exist) |
+| `BRAND_COLOUR`, `BRAND_LIGHT_COLOUR` | `#RRGGBB`: the table header fill and the Total row fill |
+| `CREDIT_TEXT` | Optional. For example `Prepared with Hestrum DocGen`. Leave unset while the credit is off |
+| `RENDER_CHROMIUM_SANDBOX` | Optional. `1` (default) or `0`, only inside a container that cannot run the sandbox |
+| `RENDER_DEADLINE_MS` | Optional, 10000 to 3600000, default 600000. The whole run is stopped after this long |
+
+Exit codes: `0` all good; `1` the run finished but a result could not be recorded, or a stored file was left behind (the log line `ORPHAN_FILES` names it); `2` wrong settings, no connection, or not the `render_worker` role; `3` the database failed during the run; `4` the run passed its deadline. Make the scheduler alert on anything but `0`.
+Logs are one JSON line per event with ids and outcomes only. A wrong setting is reported by its name, never its value.
+
+Storage (`src/render/storage.ts`): every upload says `x-upsert: false`, and any answer other than a clean success fails the upload, so a file is never overwritten. Only names of the form `pdf/<document id>/<name>.pdf` and `preview/<document id>/<name>.pdf` are accepted.
+Which token to use is the Developer's decision. The service key works; a token that can write only to this one bucket is safer, but whether the hosted project accepts one has not been tested here.
+How the hosted Storage service answers a duplicate upload is not documented in the pages I could read; the code does not depend on it (any non-success fails the upload, and every file name already carries the job number and attempt).
+
 ## Not built yet
 
-The mail provider adapter and the entry point that runs `tick` (the playbook names no email provider), the logo, the authorised signature box and the stamp box (playbook 11.11), the CANCELLED watermark (the worker passes only the snapshot, not the status), the file storage adapter and the entry point that runs the render worker, the edge functions (signed PDF links, share page, device-signature check, lease signing), the screens (React PWA),
+The mail provider adapter and the entry point that runs `tick` (the playbook names no email provider), the logo, the authorised signature box and the stamp box (playbook 11.11), the CANCELLED watermark (the worker passes only the snapshot, not the status), the edge functions (signed PDF links, share page, device-signature check, lease signing), the screens (React PWA),
 the retention setting, the signature, stamp and logo handling, and the two-connection concurrency test
 (the in-memory database used by the tests has a single connection, so row-locking under real concurrency is untested).
 
