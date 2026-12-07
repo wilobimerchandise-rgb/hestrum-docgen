@@ -12,6 +12,7 @@ The screens, the PDF engine program and the edge functions are not in this repos
 | `src/email/worker.ts`, `src/email/db.ts`, `src/email/worker.test.ts` | The email sender: sends the queued outbox messages, records the result, retries on the database's ladder; plus the job that queues reminders and alert emails. Provider-independent (mail provider, Owner address lookup and database are passed in) | 9.4, 10.4 |
 | `src/render/worker.ts`, `src/render/db.ts`, `src/render/worker.test.ts` | The PDF worker: claims render and preview jobs, has the PDF drawn, checks the result, stores it, and records it through the database. The PDF engine and the file storage are passed in | 7.3, 7.4, 10.5 |
 | `src/render/template.ts`, `src/render/words.ts`, `src/render/template.test.ts` | The document template: turns an issued snapshot or a draft preview payload into the A4 page (HTML) and the page footer for the PDF engine; amount in words | 7.6, 7.9, 11.5, 11.5a |
+| `src/render/engine.ts`, `src/render/engine.test.ts` | The PDF engine: prints the template's page in a locked-down headless Chromium with Inter embedded, and reads the finished PDF back for its page count and text | 7.3, 7.4 |
 | `db/migrations/0000_profiles.sql` | Staff profiles, exactly one active Owner | 10.1 |
 | `db/migrations/0001_subscription.sql` | Annual-only subscription, access mode derived from dates, hidden Developer functions, maintenance log | 9, Appendix B |
 | `db/migrations/0002_roles_audit.sql` | Capability catalogue, roles, caps, four-eyes, fresh MFA, audit log | 10.1 |
@@ -41,6 +42,11 @@ Test files: `subscription`, `roles`, `money_sql`, `issue`, `drafts`, `payments`,
 ## Requirements
 
 Node.js 22.18 or newer (the tests run TypeScript directly). PostgreSQL 15 or newer for the migrations (Supabase).
+The PDF engine tests print real PDFs and need the Chromium browser that Playwright uses. Install it once after `npm install`:
+
+```
+npx playwright install chromium
+```
 
 ## Run the tests
 
@@ -49,8 +55,8 @@ npm install
 npm test
 ```
 
-`npm test` runs the type check, the money tests, the email sender tests, the render worker tests, then the SQL tests. It must exit with code 0.
-Single parts: `npm run typecheck`, `npm run test:money`, `npm run test:email`, `npm run test:render`, `npm run test:sql`. One file: `node db/tests/sync.test.mjs`.
+`npm test` runs the type check, the money tests, the email sender tests, the render worker and template tests, the PDF engine tests (real browser), then the SQL tests. It must exit with code 0.
+Single parts: `npm run typecheck`, `npm run test:money`, `npm run test:email`, `npm run test:render`, `npm run test:engine`, `npm run test:sql`. One file: `node db/tests/sync.test.mjs`.
 
 ## Apply the migrations
 
@@ -141,9 +147,22 @@ The playbook leaves the PDF engine and the host open ("worker decision" in secti
 
 Known gaps: the footer shows the issue date but not the issue time, because the snapshot stores only the date; the discount row shows the amount but not its percentage, because the snapshot stores only the amount.
 
+## The PDF engine
+
+`createPdfEngine({ theme })` in `src/render/engine.ts` gives the render worker its `Engine`: `draw(input, signal)` returns the PDF bytes, the page count and the text of what was really printed (read back from the PDF itself with pdf.js). Call `close()` when the program ends.
+
+- The template builds the page; bad data is refused before any browser starts.
+- Each document is printed in its own fresh browser context, with JavaScript off and every network request refused. A page that tries to load anything fails the job with `NETWORK_BLOCKED` (the page also carries a policy that forbids it).
+- The Chromium sandbox is on. Switch it off only inside a container that cannot run it: `createPdfEngine({ theme, chromiumSandbox: false })`. The tests do the same when the environment variable `ENGINE_TEST_NO_SANDBOX=1` is set.
+- Inter (regular and bold, Latin and Latin Extended, which holds the naira sign) is embedded from the `@fontsource/inter` package, so a PDF looks the same on every machine.
+- Page size is A4 with the footer in the bottom margin: "Prepared by", issue date, thank-you line, optional credit line, and "Page X of Y".
+- A drawing that is aborted (the job's time or lease ran out) stops at once and the browser is ready for the next one. If the browser dies, the next draw starts a new one.
+
+The theme (`brand`, `brandLight` as `#RRGGBB`, and `creditText`) is passed in because the playbook gives no values for them.
+
 ## Not built yet
 
-The mail provider adapter and the entry point that runs `tick` (the playbook names no email provider), the PDF engine itself (the program that prints the page), the logo, the authorised signature box and the stamp box (playbook 11.11), the CANCELLED watermark (the worker passes only the snapshot, not the status), the file storage adapter and the entry point that runs the render worker, the edge functions (signed PDF links, share page, device-signature check, lease signing), the screens (React PWA),
+The mail provider adapter and the entry point that runs `tick` (the playbook names no email provider), the logo, the authorised signature box and the stamp box (playbook 11.11), the CANCELLED watermark (the worker passes only the snapshot, not the status), the file storage adapter and the entry point that runs the render worker, the edge functions (signed PDF links, share page, device-signature check, lease signing), the screens (React PWA),
 the retention setting, the signature, stamp and logo handling, and the two-connection concurrency test
 (the in-memory database used by the tests has a single connection, so row-locking under real concurrency is untested).
 
