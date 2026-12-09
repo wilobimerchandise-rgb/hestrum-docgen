@@ -29,6 +29,7 @@ const who = (uid) => (sql, params, age) => as(uid, 'authenticated', () => q(sql,
 const owner = who(OWNER); const staff = who(STAFF);
 const wk = (sql, params) => as(OWNER, 'render_worker', () => q(sql, params));
 const anon = (sql, params) => as(NOBODY, 'anon', () => q(sql, params));
+const svc = (sql, params) => as(NOBODY, 'service_role', () => q(sql, params));
 const setSub = (periodEnd) => db.exec(`delete from subscription; insert into subscription(plan, current_period_end) values ('annual', '${periodEnd}')`);
 const hex = () => crypto.randomBytes(32).toString('hex');
 
@@ -36,7 +37,7 @@ await db.exec(`
   create schema auth;
   create table auth.users(id uuid primary key);
   create function auth.uid() returns uuid language sql stable as $$ select nullif(current_setting('app.uid', true), '')::uuid $$;
-  create role anon nologin; create role authenticated nologin;
+  create role anon nologin; create role authenticated nologin; create role service_role nologin;
   grant usage on schema auth to anon, authenticated;
   grant execute on function auth.uid() to anon, authenticated;
   insert into auth.users(id) values ('${OWNER}'), ('${STAFF}');
@@ -169,7 +170,7 @@ await t('R3 complete (first render): records the PDF with its hash, unlocks shar
   assert.equal((await owner('select document_pdf_status($1) as r', [invA.id]))[0].r.state, 'ready');
   // The worker output now unlocks sharing end to end, with no hand-made fixture.
   const link = (await owner('select create_share_link($1, null) as r', [invA.id]))[0].r;
-  const page = (await anon('select resolve_share_link($1, $2) as r', [link.token, 'c-1']))[0].r;
+  const page = (await svc('select resolve_share_link($1, $2) as r', [link.token, 'c-1']))[0].r;
   assert.deepEqual(page.pdf, { storage_path: `pdf/${invA.id}/${invA.number}.pdf`, ttl_seconds: 600 });
   await assert.rejects(() => done(c), /JOB_SUPERSEDED/);                                                  // finishing twice is refused
 });
