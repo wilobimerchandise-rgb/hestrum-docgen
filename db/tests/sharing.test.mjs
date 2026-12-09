@@ -29,6 +29,7 @@ const t = async (name, fn) => { await fn(); passed++; console.log('ok  -', name)
 const who = (uid) => (sql, params, age) => as(uid, 'authenticated', () => q(sql, params), age);
 const sup = (sql, params) => as(OWNER, null, () => q(sql, params));
 const anon = (sql, params) => as(NOBODY, 'anon', () => q(sql, params));
+const svc = (sql, params) => as(NOBODY, 'service_role', () => q(sql, params));      // the share edge function
 const owner = who(OWNER); const staff = who(STAFF); const sharer = who(SHARER); const sharer2 = who(SHARER2);
 const setSub = (periodEnd) => db.exec(`delete from subscription; insert into subscription(plan, current_period_end) values ('annual', '${periodEnd}')`);
 const sha = (s) => crypto.createHash('sha256').update(s, 'utf8').digest('hex');
@@ -39,7 +40,7 @@ await db.exec(`
   create schema auth;
   create table auth.users(id uuid primary key);
   create function auth.uid() returns uuid language sql stable as $$ select nullif(current_setting('app.uid', true), '')::uuid $$;
-  create role anon nologin; create role authenticated nologin;
+  create role anon nologin; create role authenticated nologin; create role service_role nologin;
   grant usage on schema auth to anon, authenticated;
   grant execute on function auth.uid() to anon, authenticated;
   insert into auth.users(id) values ('${OWNER}'), ('${STAFF}'), ('${SHARER}'), ('${SHARER2}');
@@ -75,9 +76,9 @@ const invA = await mkInvoice(KA); await ready(invA.id);
 const invB = await mkInvoice(KB); await ready(invB.id);
 const invS = await mkInvoice(KA, SHARER); await ready(invS.id);                  // created by SHARER
 const link = (fn, id, exp) => fn('select create_share_link($1, $2::timestamptz) as r', [id, exp ?? null]).then((r) => r[0].r);
-const resolve = (tok, key = 'client-1') => anon('select resolve_share_link($1, $2) as r', [tok, key]).then((r) => r[0].r);
-const preview = (tok, key = 'client-1') => anon('select share_preview($1, $2) as r', [tok, key]).then((r) => r[0].r);
-const view = (tok, key = 'client-1') => anon('select record_share_view($1, $2) as r', [tok, key]).then((r) => r[0].r);
+const resolve = (tok, key = 'client-1') => svc('select resolve_share_link($1, $2) as r', [tok, key]).then((r) => r[0].r);
+const preview = (tok, key = 'client-1') => svc('select share_preview($1, $2) as r', [tok, key]).then((r) => r[0].r);
+const view = (tok, key = 'client-1') => svc('select record_share_view($1, $2) as r', [tok, key]).then((r) => r[0].r);
 const views = async () => (await q('select count(*)::int as n from share_views'))[0].n;
 const GENERIC = { available: false };
 
@@ -200,8 +201,8 @@ await t('H4 views: only the beacon counts; once per link and client in 30 minute
   assert.equal(await views(), n + 1);
   await assert.rejects(() => db.exec('update share_views set viewed_at = now()'), /INSERT_ONLY_TABLE/);
   await assert.rejects(() => db.exec('delete from share_views'), /INSERT_ONLY_TABLE/);
-  await assert.rejects(() => anon('select record_share_view($1, null)', [lk.token]), /CLIENT_KEY_REQUIRED/);
-  await assert.rejects(() => anon('select record_share_view($1, $2)', [lk.token, 'x'.repeat(101)]), /CLIENT_KEY_REQUIRED/);
+  await assert.rejects(() => svc('select record_share_view($1, null)', [lk.token]), /CLIENT_KEY_REQUIRED/);
+  await assert.rejects(() => svc('select record_share_view($1, $2)', [lk.token, 'x'.repeat(101)]), /CLIENT_KEY_REQUIRED/);
 });
 
 await t('H5 expiry and revoke: exact expiry second, Owner or creator revokes, frozen afterwards, audited', async () => {
@@ -264,7 +265,7 @@ await t('H6 guessing is throttled per client: 10 misses a minute, then nothing i
   assert.equal((await q('select count(*)::int as n from share_link_failures'))[0].n, 0);
 });
 
-await t('H7 privileges: three public entry points only, no caller-supplied clock, no direct reads for anyone', async () => {
+await t('H7 privileges: three entry points for the server side only, no caller-supplied clock, no direct reads for anyone', async () => {
   for (const sql of ['select * from share_links', 'select * from share_views', 'select * from share_link_failures', 'select * from document_pdfs',
     'insert into share_links(document_id, token_hash, created_by) values (gen_random_uuid(), repeat($$a$$, 64), gen_random_uuid())',
     'insert into document_pdfs(document_id, storage_path, page_count) values (gen_random_uuid(), $$x$$, 1)', 'insert into share_views(link_id, client_key) values (gen_random_uuid(), $$x$$)']) {
@@ -279,9 +280,16 @@ await t('H7 privileges: three public entry points only, no caller-supplied clock
   }
   // The public functions take no time argument: a third argument does not resolve.
   for (const sql of ['select resolve_share_link($1, $2, now())', 'select record_share_view($1, $2, now())', 'select share_preview($1, $2, now())']) {
-    await assert.rejects(() => anon(sql, [TOK, 'k']), /does not exist|function .* unique/i, sql);
+    await assert.rejects(() => svc(sql, [TOK, 'k']), /does not exist|function .* unique/i, sql);
   }
-  for (const fn of [anon, owner]) assert.equal((await fn('select resolve_share_link($1, $2) as r', [TOK, 'k-ok']))[0].r.available, true);
+  assert.equal((await svc('select resolve_share_link($1, $2) as r', [TOK, 'k-ok']))[0].r.available, true);
+  // Visitors and signed-in people cannot call the three entry points at all: the client key is worked out by the server, never supplied by a caller.
+  for (const fn of [anon, owner, staff]) {
+    for (const sql of ['select resolve_share_link($1, $2)', 'select record_share_view($1, $2)', 'select share_preview($1, $2)']) await assert.rejects(() => fn(sql, [TOK, 'k-new']), /permission denied/, sql);
+  }
+  // The server side cannot reach the staff functions or the tables either.
+  for (const sql of ['select list_share_links($1)', 'select revoke_share_link($1)', 'select create_share_link($1, null)']) await assert.rejects(() => svc(sql, [invA.id]), /permission denied/, sql);
+  for (const sql of ['select * from share_links', 'select * from share_views', 'select * from documents']) await assert.rejects(() => svc(sql), /permission denied/, sql);
   // The staff side is closed to anonymous callers.
   for (const sql of ['select list_share_links($1)', 'select revoke_share_link($1)', 'select create_share_link($1, null)']) await assert.rejects(() => anon(sql, [invA.id]), /permission denied/, sql);
   // PDFs and readiness are immutable.
