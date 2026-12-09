@@ -2,7 +2,7 @@
 
 Quotations, invoices, receipts, credit notes and waybills for Hestrum Projects & Services Limited.
 Built step by step from the Hestrum DocGen Expert Prompt Playbook v6.0. This repository holds the tested database core and money engine so far.
-The screens, the PDF engine program and the edge functions are not in this repository yet (see "Not built yet").
+The screens and the other edge functions are not in this repository yet (see "Not built yet").
 
 ## What is in the repository
 
@@ -35,6 +35,7 @@ The screens, the PDF engine program and the edge functions are not in this repos
 | `db/migrations/0018_document_list.sql` | List and search of quotations, invoices, receipts and credit notes, with derived balance, payment state and overdue | 7 (document screens) |
 | `db/migrations/0019_reports.sql` | Owner dashboard numbers, receivables ageing with top customers, collections (capability reports.view) | roles table, Owner dashboard and Reports screens |
 | `db/migrations/0020_grants_hardening.sql` | Closes permissions Supabase leaves open by default (anonymous access to subscription helpers, the fee, a view, sequences) and closes the defaults for new objects | 9 (security) |
+| `db/migrations/0021_share_server_only.sql` | Closes the three customer share-link functions to visitors and signed-in people; only the server side (the service role, used by the share edge function) can call them, so a caller can no longer invent client keys to get around the rate limit | 7.5, 10.5 |
 | `db/tests/*.test.mjs` | One SQL test file per migration area; they run every migration in an in-memory Postgres (PGlite). `bootstrap.test.mjs` runs the bootstrap block from this README | Appendix B |
 | `.github/workflows/ci.yml` | Runs `npm test` on every push and pull request | |
 
@@ -61,7 +62,7 @@ Single parts: `npm run typecheck`, `npm run test:money`, `npm run test:email`, `
 
 ## Apply the migrations
 
-Run every file in `db/migrations/` in name order, once, on an empty Supabase project: `0000` to `0020`. Run them as the `postgres` role (the SQL Editor does): migration `0020` sets default privileges for objects that role creates later.
+Run every file in `db/migrations/` in name order, once, on an empty Supabase project: `0000` to `0021`. Run them as the `postgres` role (the SQL Editor does): migration `0020` sets default privileges for objects that role creates later.
 Never edit a migration that has been applied; add a new numbered file instead.
 The migrations were tested on PGlite only, not yet on a hosted Supabase project. Apply them to a new project first and run the bootstrap below.
 
@@ -184,9 +185,20 @@ Storage (`src/render/storage.ts`): every upload says `x-upsert: false`, and any 
 Which token to use is the Developer's decision. The service key works; a token that can write only to this one bucket is safer, but whether the hosted project accepts one has not been tested here.
 How the hosted Storage service answers a duplicate upload is not documented in the pages I could read; the code does not depend on it (any non-success fails the upload, and every file name already carries the job number and attempt).
 
+## The customer share function (`supabase/functions/share/`)
+
+`handler.ts` holds every rule and uses only web-standard APIs; `deps.ts` makes the real database and Storage calls with plain `fetch`; `index.ts` only starts `Deno.serve`. `share.test.ts` (22 tests) runs the handler against fakes and `deps.ts` against a local fake HTTP server. `index.ts` is not run by the tests (Deno is not part of the test setup).
+
+Routes (all under `/functions/v1/share`): `POST /resolve` and `POST /view` take `{"token": "<64 hex characters>"}`; `GET /preview/<token>` gives chat and social link previews (business name and document type only).
+Rules: the client key is a keyed hash of the caller's address made on the server (callers cannot choose it); the PDF link is signed for at most 600 seconds and only after the database accepts the token; unknown, revoked, expired and malformed links all give the same 404; a rate limit gives 429; programs that fetch links on their own (chat previews, crawlers, scanners, no User-Agent) get the bare preview, are refused on `/resolve` and are never counted on `/view`; the token and the caller's address are never logged (a short hash prefix of the token is); every answer is `no-store`, `no-referrer`, `noindex` and cannot be framed.
+
+Settings (`supabase secrets set NAME=value`; `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` are provided by the platform): `SHARE_ALLOWED_ORIGIN` (the customer page address), `SHARE_CLIENT_PEPPER` (random, at least 32 characters; changing it resets everyone's rate-limit and view history), `SHARE_BUCKET`, optional `SHARE_CLIENT_IP_HEADER` (default `cf-connecting-ip`) and `SHARE_TRUSTED_PROXY_HOPS` (default 1).
+Deploy with `supabase functions deploy share --no-verify-jwt` (customers have no account). Before going live, check that the header named in `SHARE_CLIENT_IP_HEADER` is really set by your platform and cannot be set by the caller; if it were, the rate limit could be dodged.
+Not verified against a hosted project: the exact answer shape of the Storage "sign" call. The code accepts only the documented shape and fails closed ("try again") on anything else.
+
 ## Not built yet
 
-The mail provider adapter and the entry point that runs `tick` (the playbook names no email provider), the logo, the authorised signature box and the stamp box (playbook 11.11), the CANCELLED watermark (the worker passes only the snapshot, not the status), the edge functions (signed PDF links, share page, device-signature check, lease signing), the screens (React PWA),
+The mail provider adapter and the entry point that runs `tick` (the playbook names no email provider), the logo, the authorised signature box and the stamp box (playbook 11.11), the CANCELLED watermark (the worker passes only the snapshot, not the status), the other edge functions (device-signature check, lease signing, PDF export link) and the customer share page itself, the screens (React PWA),
 the retention setting, the signature, stamp and logo handling, and the two-connection concurrency test
 (the in-memory database used by the tests has a single connection, so row-locking under real concurrency is untested).
 
