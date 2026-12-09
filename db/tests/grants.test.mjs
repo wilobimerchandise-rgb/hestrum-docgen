@@ -34,7 +34,7 @@ await db.exec(`
   create schema auth;
   create table auth.users(id uuid primary key);
   create function auth.uid() returns uuid language sql stable as $$ select nullif(current_setting('app.uid', true), '')::uuid $$;
-  create role anon nologin; create role authenticated nologin;
+  create role anon nologin; create role authenticated nologin; create role service_role nologin;
   grant usage on schema auth to anon, authenticated;
   grant execute on function auth.uid() to anon, authenticated;
   -- What hosted Supabase does for everything created in the public schema:
@@ -57,20 +57,20 @@ await owner('select assign_role($1, $2, $3)', [STAFF, 'Chinedu Eze', (await q("s
 const fnRows = async () => q(`
   select p.oid::regprocedure::text as fn, p.proname as name, p.prosecdef as definer, p.proargnames as args,
          has_function_privilege('anon', p.oid, 'execute') as anon, has_function_privilege('authenticated', p.oid, 'execute') as auth,
-         has_function_privilege('render_worker', p.oid, 'execute') as render_worker, has_function_privilege('sync_service', p.oid, 'execute') as sync_service,
+         has_function_privilege('render_worker', p.oid, 'execute') as render_worker, has_function_privilege('sync_service', p.oid, 'execute') as sync_service, has_function_privilege('service_role', p.oid, 'execute') as service_role,
          has_function_privilege('email_worker', p.oid, 'execute') as email_worker
   from pg_proc p join pg_namespace n on n.oid = p.pronamespace
   where n.nspname = 'public' and p.prorettype <> 'trigger'::regtype and p.prokind = 'f'
   order by 1`);
 const names = (rows, key) => rows.filter((r) => r[key]).map((r) => r.fn);
 
-await t('G1 anonymous visitors can run exactly the three share-link functions and nothing else', async () => {
+await t('G1 anonymous visitors can run no function at all: every public entry point goes through the server side', async () => {
   const rows = await fnRows();
   assert.ok(rows.length > 100, 'the audit should see every function');
-  assert.deepEqual(names(rows, 'anon').sort(), ['record_share_view(text,text)', 'resolve_share_link(text,text)', 'share_preview(text,text)']);
+  assert.deepEqual(names(rows, 'anon'), []);
 });
 
-await t('G2 signed-in people can run exactly these 89 functions: Owner and Staff actions, reads, Developer-only functions that check for a platform admin, and pure helpers', async () => {
+await t('G2 signed-in people can run exactly these 86 functions: Owner and Staff actions, reads, Developer-only functions that check for a platform admin, and pure helpers', async () => {
   // Reviewed by hand. Anything not listed (write_audit, role_snapshot, require_fresh_mfa, every worker and _core function) must stay closed.
   // When a migration adds a function that people should be able to call, add it here on purpose; a surprise entry means a forgotten revoke.
   const allowed = [
@@ -125,7 +125,6 @@ await t('G2 signed-in people can run exactly these 89 functions: Owner and Staff
     "preview_storage_path(bigint)",
     "receivables_ageing(integer)",
     "record_payment(text,uuid,text,text,date,text,text)",
-    "record_share_view(text,text)",
     "record_wht_credit_note(uuid,text,date)",
     "register_device(text,text)",
     "renew_subscription(text,bigint,text,text)",
@@ -136,7 +135,6 @@ await t('G2 signed-in people can run exactly these 89 functions: Owner and Staff
     "require_capability(text,bigint,uuid)",
     "require_full_access()",
     "require_platform_admin(text,text)",
-    "resolve_share_link(text,text)",
     "resolve_sync_intent(uuid,text)",
     "return_document(uuid,text)",
     "return_waybill(uuid,text)",
@@ -153,7 +151,6 @@ await t('G2 signed-in people can run exactly these 89 functions: Owner and Staff
     "set_receipt_stamp_always_paid(boolean)",
     "set_short_pay_cap(bigint)",
     "set_vat(boolean,integer)",
-    "share_preview(text,text)",
     "start_subscription(integer,text,text)",
     "submit_document(uuid)",
     "submit_waybill(uuid)",
@@ -168,7 +165,7 @@ await t('G2 signed-in people can run exactly these 89 functions: Owner and Staff
   const open = names(rows, 'auth');
   assert.deepEqual(open.filter((x) => !allowed.includes(x)), [], 'open to signed-in people but not on the list');
   assert.deepEqual(allowed.filter((x) => !open.includes(x)), [], 'on the list but not open');
-  assert.equal(open.length, 89);
+  assert.equal(open.length, 86);
   for (const closed of ['write_audit', 'role_snapshot', 'require_fresh_mfa']) {
     assert.ok(rows.some((r) => r.name === closed), `${closed} should exist`);
     assert.ok(!rows.some((r) => r.name === closed && (r.auth || r.anon)), `${closed} is open`);
@@ -181,6 +178,7 @@ await t('G3 each service role can run exactly its own functions, and none of the
     render_worker: ['preview_claim_job()', 'preview_complete(bigint,integer,text,integer)', 'preview_fail(bigint,integer,text)', 'preview_sweep()',
       'render_check_stuck()', 'render_claim_job()', 'render_complete(bigint,integer,text,text,integer,text,text)', 'render_fail(bigint,integer,text)'],
     sync_service: ['sync_apply_intent(uuid,text,text,text,jsonb,timestamp with time zone)', 'sync_lease_claims(uuid)'],
+    service_role: ['record_share_view(text,text)', 'resolve_share_link(text,text)', 'share_preview(text,text)'],      // the share edge function
     email_worker: ['email_claim_batch(integer)', 'email_mark_failed(bigint,integer,text)', 'email_mark_sent(bigint,integer,text)',
       'queue_owner_alert_emails()', 'queue_subscription_reminders()'],
   };
@@ -254,9 +252,9 @@ await t('G8 in practice: the subscription helpers, the fee and the maintenance v
   await assert.rejects(() => owner("insert into maintenance_summary(action, reason, ticket) values ('a', 'b', 'c')"), /permission denied/);
   await assert.rejects(() => staff('delete from maintenance_summary'), /permission denied/);
   await assert.rejects(() => anon('select * from maintenance_summary'), /permission denied/);
-  // The share-link entry points are still reachable without signing in (a bad link answers; it does not throw a permission error).
-  const r = await anon("select share_preview('not-a-real-token', 'client-1') as r");
-  assert.ok(r[0].r !== undefined);
+  // The share-link entry points are closed to visitors: the client key is worked out by the server, never supplied by a caller.
+  await assert.rejects(() => anon("select share_preview('not-a-real-token', 'client-1')"), /permission denied/);
+  await assert.rejects(() => owner("select resolve_share_link('not-a-real-token', 'client-1')"), /permission denied/);
 });
 
 console.log(`\n${passed} grants tests passed`);
