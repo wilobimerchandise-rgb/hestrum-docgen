@@ -2,7 +2,7 @@
 
 Quotations, invoices, receipts, credit notes and waybills for Hestrum Projects & Services Limited.
 Built step by step from the Hestrum DocGen Expert Prompt Playbook v6.0. This repository holds the tested database core and money engine so far.
-The screens and the other edge functions are not in this repository yet (see "Not built yet").
+The staff screens and the other edge functions are not in this repository yet (see "Not built yet").
 
 ## What is in the repository
 
@@ -196,9 +196,17 @@ Settings (`supabase secrets set NAME=value`; `SUPABASE_URL` and `SUPABASE_SERVIC
 Deploy with `supabase functions deploy share --no-verify-jwt` (customers have no account). Before going live, check that the header named in `SHARE_CLIENT_IP_HEADER` is really set by your platform and cannot be set by the caller; if it were, the rate limit could be dodged.
 Not verified against a hosted project: the exact answer shape of the Storage "sign" call. The code accepts only the documented shape and fails closed ("try again") on anything else.
 
+## The customer share page (`web/share/`)
+
+Three files the customer's browser loads: `index.html`, `share.css`, `share.js`, plus `format.js` (money, dates, the WhatsApp link and the page content built from the issued snapshot; no DOM, no network). It follows Google Modern Web Guidance (native elements, no libraries, ES modules, nothing stored in the browser). `web/share/share.test.ts` checks it against real snapshots from the real migrations and in real Chromium (`npm run test:web`; set `ENGINE_TEST_NO_SANDBOX=1` inside a container that cannot run the Chromium sandbox).
+
+The link is `https://<page address>/<folder>/index.html#<64 character token>`. The token sits after the `#`, so no server, log or referrer ever receives it. The page asks the share function for the document, shows it, and sends one view beacon only while the page is visible to a person. It shows: business details, document title and dates, customer, the item grid (scrolls inside its own box on a phone), totals, bank details with Copy account number (invoices and quotations only), Download PDF, Message us on WhatsApp (only when the business phone is a Nigerian number it can turn into a WhatsApp link), notes. A cancelled document says so in words and offers no download or bank details. Before the 10 minute download link runs out the page offers a fresh one.
+Before going live: open `index.html` and set `content` of the `share-api` meta tag to the address of the share function (for example `https://YOUR-PROJECT.supabase.co/functions/v1/share`, no trailing slash), and set `SHARE_ALLOWED_ORIGIN` of the share function to the address the page is served from. Serve the folder over https only. If your host lets you set headers, add `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff`, `X-Robots-Tag: noindex` and `Content-Security-Policy: frame-ancestors 'none'` (a meta tag cannot set the last one).
+Known limits: chat apps (WhatsApp, Slack) cannot see a `#` token, so a pasted link previews as this static page, not with the business name; giving them the business-name preview means serving links through the share function's `/preview/<token>` route, a hosting decision the playbook does not make. The page has no business colours or logo yet (no values in the playbook, and no logo until 11.11), and no amount in words (the PDF has it). The WhatsApp message text ("Hello, I am writing about Invoice ...") is mine, not the playbook's.
+
 ## Not built yet
 
-The mail provider adapter and the entry point that runs `tick` (the playbook names no email provider), the logo, the authorised signature box and the stamp box (playbook 11.11), the CANCELLED watermark (the worker passes only the snapshot, not the status), the other edge functions (device-signature check, lease signing, PDF export link) and the customer share page itself, the screens (React PWA),
+The mail provider adapter and the entry point that runs `tick` (the playbook names no email provider), the logo, the authorised signature box and the stamp box (playbook 11.11), the CANCELLED watermark (the worker passes only the snapshot, not the status), the other edge functions (device-signature check, lease signing, PDF export link) and the staff screens, the screens (React PWA),
 the retention setting, the signature, stamp and logo handling, and the two-connection concurrency test
 (the in-memory database used by the tests has a single connection, so row-locking under real concurrency is untested).
 
