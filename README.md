@@ -37,10 +37,12 @@ The staff screens and the other edge functions are not in this repository yet (s
 | `db/migrations/0020_grants_hardening.sql` | Closes permissions Supabase leaves open by default (anonymous access to subscription helpers, the fee, a view, sequences) and closes the defaults for new objects | 9 (security) |
 | `db/migrations/0021_share_server_only.sql` | Closes the three customer share-link functions to visitors and signed-in people; only the server side (the service role, used by the share edge function) can call them, so a caller can no longer invent client keys to get around the rate limit | 7.5, 10.5 |
 | `db/migrations/0022_document_pdf_path.sql` | `document_pdf_path(document)`: the file path, number and status of an issued document's PDF, for the staff PDF link function. Only an active person who could open that document gets it; works in every subscription state; changes nothing. |
+| `db/migrations/0023_sync_device_key.sql` | `sync_device_key(device)`: a device's registered public key and whether it is revoked, for the sync edge function's signature check. Callable by `sync_service` only; changes nothing (not even last_seen_at). |
+| `supabase/functions/sync/crypto.ts`, `handler.ts`, `deps.ts`, `index.ts`, `sync.test.ts`, `scripts/make-lease-key.mjs` | The device sync function: signed lease requests and signed queued actions from the phone app (section 10.6, 12.6) | 10.6, 12.6 |
 | `db/tests/*.test.mjs` | One SQL test file per migration area; they run every migration in an in-memory Postgres (PGlite). `bootstrap.test.mjs` runs the bootstrap block from this README | Appendix B |
 | `.github/workflows/ci.yml` | Runs `npm test` on every push and pull request | |
 
-Test files: `subscription`, `roles`, `money_sql`, `issue`, `drafts`, `payments`, `credit_notes`, `waybills`, `settings`, `export`, `sharing`, `render`, `sync`, `sync_invoice`, `preview`, `pdf_path`, `waybill_list`, `notifications`, `document_list`, `reports`, `grants`, `bootstrap`.
+Test files: `subscription`, `roles`, `money_sql`, `issue`, `drafts`, `payments`, `credit_notes`, `waybills`, `settings`, `export`, `sharing`, `render`, `sync`, `sync_invoice`, `preview`, `pdf_path`, `sync_key`, `waybill_list`, `notifications`, `document_list`, `reports`, `grants`, `bootstrap`.
 
 ## Requirements
 
@@ -63,7 +65,7 @@ Single parts: `npm run typecheck`, `npm run test:money`, `npm run test:email`, `
 
 ## Apply the migrations
 
-Run every file in `db/migrations/` in name order, once, on an empty Supabase project: `0000` to `0022`. Run them as the `postgres` role (the SQL Editor does): migration `0020` sets default privileges for objects that role creates later.
+Run every file in `db/migrations/` in name order, once, on an empty Supabase project: `0000` to `0023`. Run them as the `postgres` role (the SQL Editor does): migration `0020` sets default privileges for objects that role creates later.
 Never edit a migration that has been applied; add a new numbered file instead.
 The migrations were tested on PGlite only, not yet on a hosted Supabase project. Apply them to a new project first and run the bootstrap below.
 
@@ -214,9 +216,31 @@ Rules: the database is asked AS THE CALLER with the caller's own token (function
 Settings (`supabase secrets set NAME=value`; `SUPABASE_URL`, `SUPABASE_ANON_KEY` and `SUPABASE_SERVICE_ROLE_KEY` are provided by the platform): `PDF_LINK_ALLOWED_ORIGIN` (the address the staff app is served from), `PDF_BUCKET` (the bucket the PDF worker uploads to). Deploy with the platform's sign-in check on (the default): `supabase functions deploy pdf-link`.
 Not verified against a hosted project: the exact error body PostgREST gives for a raised exception, the Storage "sign" answer shape, and that a function may import `../share/deps.ts` from its sibling folder at deploy time (if the deploy refuses, copy that file into `supabase/functions/_shared/` and change the import in `deps.ts`). No per-person rate limit and no download audit row exist (the playbook asks for neither). The ZIP of every issued PDF (9.8) is not served here: its worker is not built.
 
+## The device sync function (`supabase/functions/sync/`)
+
+`handler.ts` holds the rules, `crypto.ts` checks device signatures and signs leases, `deps.ts` makes the real database calls, `index.ts` only starts `Deno.serve`; `sync.test.ts` (15 tests) runs the handler against the real database functions as the `sync_service` role, with real ECDSA keys. `index.ts` is not run by the tests (Deno is not part of the test setup) and is not type-checked (it imports `npm:pg`).
+
+Two routes, both `POST` with a JSON body and no sign-in header (the signature is the proof of identity):
+- `/lease`: `{device_id, signed_at, signature}`. `signed_at` is epoch seconds and must be within 300 seconds of the server clock. The answer is `{lease}`, a standard ES256 JWS token the app can verify offline with the public key printed by `scripts/make-lease-key.mjs`. A revoked device or a deactivated user gets a SIGNED `{revoked:true, reason}` lease, so the app wipes itself only on a genuine message.
+- `/intent`: `{device_id, idempotency_key, nonce, kind, client_time, payload_json, signature}`. `payload_json` is the exact JSON text that was signed (max 8,192 characters). The answer is `{result:{intent_id, status, code, document_id, number, duplicate}}`; `status` is applied, ignored, attention or rejected, and a retry of the same key returns the same result with `duplicate:true`.
+
+What the device signs (ECDSA P-256 / SHA-256, 64 byte IEEE P1363 signature, base64url, 86 characters), with `\n` as a line break:
+- lease: `hestrum-lease-v1`, device id, signed_at
+- intent: `hestrum-intent-v1`, device id, idempotency key, nonce, kind, client time, payload_json exactly as sent
+
+The registered public key may be SPKI or the raw 65 byte point, in base64 or base64url. An unknown device, a wrong key, an altered field, a stale time and a malformed signature all get the same `401 invalid_signature`; a bad request shape gets `400`; a database fault gets `502 try_again`. Logs carry only an 8 character device prefix and a bare error code, never the payload, the signature or the key.
+
+Set up once:
+1. `node scripts/make-lease-key.mjs <key-id>` prints `LEASE_KEY_ID`, `LEASE_SIGNING_KEY` (secret) and `LEASE_PUBLIC_KEY` (goes into the app).
+2. In the SQL editor, as the owner of the database: `alter role sync_service with login password '<long random password>';` The function connects to Postgres directly as that role (PostgREST cannot switch to it); use the pooled connection string with that user.
+3. `supabase secrets set SYNC_DB_URL=... LEASE_SIGNING_KEY=... LEASE_KEY_ID=... SYNC_ALLOWED_ORIGIN=<the address the staff app is served from>`
+4. `supabase functions deploy sync --no-verify-jwt` (a phone with an expired session must still be able to ask; the signature is the check).
+
+Not verified against a hosted project: `npm:pg` inside a Deno edge function, and that a function may import `../share/deps.ts` from its sibling folder at deploy time. No rate limit exists on this function. The phone-side code that signs requests and verifies leases is not built yet.
+
 ## Not built yet
 
-The mail provider adapter and the entry point that runs `tick` (the playbook names no email provider), the logo, the authorised signature box and the stamp box (playbook 11.11), the CANCELLED watermark (the worker passes only the snapshot, not the status), the other edge functions (device-signature check, lease signing, the ZIP-of-all-PDFs download) and the staff screens (React PWA),
+The mail provider adapter and the entry point that runs `tick` (the playbook names no email provider), the logo, the authorised signature box and the stamp box (playbook 11.11), the CANCELLED watermark (the worker passes only the snapshot, not the status), the ZIP-of-all-PDFs download function and the phone-side signing code and the staff screens (React PWA),
 the retention setting, the signature, stamp and logo handling, and the two-connection concurrency test
 (the in-memory database used by the tests has a single connection, so row-locking under real concurrency is untested).
 
