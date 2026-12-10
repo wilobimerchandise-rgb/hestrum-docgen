@@ -36,10 +36,11 @@ The staff screens and the other edge functions are not in this repository yet (s
 | `db/migrations/0019_reports.sql` | Owner dashboard numbers, receivables ageing with top customers, collections (capability reports.view) | roles table, Owner dashboard and Reports screens |
 | `db/migrations/0020_grants_hardening.sql` | Closes permissions Supabase leaves open by default (anonymous access to subscription helpers, the fee, a view, sequences) and closes the defaults for new objects | 9 (security) |
 | `db/migrations/0021_share_server_only.sql` | Closes the three customer share-link functions to visitors and signed-in people; only the server side (the service role, used by the share edge function) can call them, so a caller can no longer invent client keys to get around the rate limit | 7.5, 10.5 |
+| `db/migrations/0022_document_pdf_path.sql` | `document_pdf_path(document)`: the file path, number and status of an issued document's PDF, for the staff PDF link function. Only an active person who could open that document gets it; works in every subscription state; changes nothing. |
 | `db/tests/*.test.mjs` | One SQL test file per migration area; they run every migration in an in-memory Postgres (PGlite). `bootstrap.test.mjs` runs the bootstrap block from this README | Appendix B |
 | `.github/workflows/ci.yml` | Runs `npm test` on every push and pull request | |
 
-Test files: `subscription`, `roles`, `money_sql`, `issue`, `drafts`, `payments`, `credit_notes`, `waybills`, `settings`, `export`, `sharing`, `render`, `sync`, `sync_invoice`, `preview`, `waybill_list`, `notifications`, `document_list`, `reports`, `grants`, `bootstrap`.
+Test files: `subscription`, `roles`, `money_sql`, `issue`, `drafts`, `payments`, `credit_notes`, `waybills`, `settings`, `export`, `sharing`, `render`, `sync`, `sync_invoice`, `preview`, `pdf_path`, `waybill_list`, `notifications`, `document_list`, `reports`, `grants`, `bootstrap`.
 
 ## Requirements
 
@@ -62,7 +63,7 @@ Single parts: `npm run typecheck`, `npm run test:money`, `npm run test:email`, `
 
 ## Apply the migrations
 
-Run every file in `db/migrations/` in name order, once, on an empty Supabase project: `0000` to `0021`. Run them as the `postgres` role (the SQL Editor does): migration `0020` sets default privileges for objects that role creates later.
+Run every file in `db/migrations/` in name order, once, on an empty Supabase project: `0000` to `0022`. Run them as the `postgres` role (the SQL Editor does): migration `0020` sets default privileges for objects that role creates later.
 Never edit a migration that has been applied; add a new numbered file instead.
 The migrations were tested on PGlite only, not yet on a hosted Supabase project. Apply them to a new project first and run the bootstrap below.
 
@@ -204,9 +205,18 @@ The link is `https://<page address>/<folder>/index.html#<64 character token>`. T
 Before going live: open `index.html` and set `content` of the `share-api` meta tag to the address of the share function (for example `https://YOUR-PROJECT.supabase.co/functions/v1/share`, no trailing slash), and set `SHARE_ALLOWED_ORIGIN` of the share function to the address the page is served from. Serve the folder over https only. If your host lets you set headers, add `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff`, `X-Robots-Tag: noindex` and `Content-Security-Policy: frame-ancestors 'none'` (a meta tag cannot set the last one).
 Known limits: chat apps (WhatsApp, Slack) cannot see a `#` token, so a pasted link previews as this static page, not with the business name; giving them the business-name preview means serving links through the share function's `/preview/<token>` route, a hosting decision the playbook does not make. The page has no business colours or logo yet (no values in the playbook, and no logo until 11.11), and no amount in words (the PDF has it). The WhatsApp message text ("Hello, I am writing about Invoice ...") is mine, not the playbook's.
 
+## The staff PDF link function (`supabase/functions/pdf-link/`)
+
+`handler.ts` holds the rules, `deps.ts` makes the real database and Storage calls, `index.ts` only starts `Deno.serve`; `pdf-link.test.ts` (15 tests) runs the handler against the real database functions and the service layer against a local fake server. `index.ts` is not run by the tests (Deno is not part of the test setup).
+
+A signed-in staff member sends `POST` with `Authorization: Bearer <their access token>` and one of `{"kind":"document","document_id":"<uuid>"}` or `{"kind":"preview","job_id":<number>}`. The answer is `{kind, url, expires_in, filename}`: a signed link that lives 600 seconds at most. A preview link is cut to the time the preview has left (and refused when under 5 seconds are left).
+Rules: the database is asked AS THE CALLER with the caller's own token (functions `document_pdf_path`, migration 0022, and `preview_storage_path`), so the app's own rules decide who gets which file; only after the database says yes does the function use the service key, and only to sign that one path. A person without rights and a document that does not exist both get `404 not_found`; a PDF not drawn yet gets `409 not_ready`; a visitor token gets `403`; no or a bad token gets `401`. The path from the database must be a clean `pdf/<that document>/<name>.pdf` (or `preview/<id>/<name>.pdf`) or nothing is signed. Sign-in tokens, paths and document ids are never logged. Downloading works in every subscription state (it is a read).
+Settings (`supabase secrets set NAME=value`; `SUPABASE_URL`, `SUPABASE_ANON_KEY` and `SUPABASE_SERVICE_ROLE_KEY` are provided by the platform): `PDF_LINK_ALLOWED_ORIGIN` (the address the staff app is served from), `PDF_BUCKET` (the bucket the PDF worker uploads to). Deploy with the platform's sign-in check on (the default): `supabase functions deploy pdf-link`.
+Not verified against a hosted project: the exact error body PostgREST gives for a raised exception, the Storage "sign" answer shape, and that a function may import `../share/deps.ts` from its sibling folder at deploy time (if the deploy refuses, copy that file into `supabase/functions/_shared/` and change the import in `deps.ts`). No per-person rate limit and no download audit row exist (the playbook asks for neither). The ZIP of every issued PDF (9.8) is not served here: its worker is not built.
+
 ## Not built yet
 
-The mail provider adapter and the entry point that runs `tick` (the playbook names no email provider), the logo, the authorised signature box and the stamp box (playbook 11.11), the CANCELLED watermark (the worker passes only the snapshot, not the status), the other edge functions (device-signature check, lease signing, PDF export link) and the staff screens, the screens (React PWA),
+The mail provider adapter and the entry point that runs `tick` (the playbook names no email provider), the logo, the authorised signature box and the stamp box (playbook 11.11), the CANCELLED watermark (the worker passes only the snapshot, not the status), the other edge functions (device-signature check, lease signing, the ZIP-of-all-PDFs download) and the staff screens (React PWA),
 the retention setting, the signature, stamp and logo handling, and the two-connection concurrency test
 (the in-memory database used by the tests has a single connection, so row-locking under real concurrency is untested).
 
