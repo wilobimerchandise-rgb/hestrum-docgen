@@ -39,6 +39,7 @@ The staff screens and the other edge functions are not in this repository yet (s
 | `db/migrations/0022_document_pdf_path.sql` | `document_pdf_path(document)`: the file path, number and status of an issued document's PDF, for the staff PDF link function. Only an active person who could open that document gets it; works in every subscription state; changes nothing. |
 | `db/migrations/0023_sync_device_key.sql` | `sync_device_key(device)`: a device's registered public key and whether it is revoked, for the sync edge function's signature check. Callable by `sync_service` only; changes nothing (not even last_seen_at). |
 | `supabase/functions/sync/crypto.ts`, `handler.ts`, `deps.ts`, `index.ts`, `sync.test.ts`, `scripts/make-lease-key.mjs` | The device sync function: signed lease requests and signed queued actions from the phone app (section 10.6, 12.6) | 10.6, 12.6 |
+| `web/sync/codec.js`, `messages.js`, `device-key.js`, `idb-store.js`, `lease.js`, `client.js`, `sync-client.test.ts`, `idb-store.test.ts` | The phone side of device sync: the non-extractable signing key and where it is kept, the signed texts, the offline lease check and the read-only / wipe rules, and the client that talks to the sync function | 10.6, 12.6 |
 | `db/tests/*.test.mjs` | One SQL test file per migration area; they run every migration in an in-memory Postgres (PGlite). `bootstrap.test.mjs` runs the bootstrap block from this README | Appendix B |
 | `.github/workflows/ci.yml` | Runs `npm test` on every push and pull request | |
 
@@ -236,11 +237,22 @@ Set up once:
 3. `supabase secrets set SYNC_DB_URL=... LEASE_SIGNING_KEY=... LEASE_KEY_ID=... SYNC_ALLOWED_ORIGIN=<the address the staff app is served from>`
 4. `supabase functions deploy sync --no-verify-jwt` (a phone with an expired session must still be able to ask; the signature is the check).
 
-Not verified against a hosted project: `npm:pg` inside a Deno edge function, and that a function may import `../share/deps.ts` from its sibling folder at deploy time. No rate limit exists on this function. The phone-side code that signs requests and verifies leases is not built yet.
+Not verified against a hosted project: `npm:pg` inside a Deno edge function, and that a function may import `../share/deps.ts` from its sibling folder at deploy time. No rate limit exists on this function. The phone-side code is in `web/sync/`.
+
+## The phone side of device sync (`web/sync/`)
+
+Plain ES modules with no page and no framework, so any screen can use them. `sync-client.test.ts` (12 tests) runs the client against the real sync handler and real database functions; `idb-store.test.ts` (1 test) runs the key store in a real Chromium, which the test setup already needs for the PDF engine (set `ENGINE_TEST_NO_SANDBOX=1` inside a container).
+
+- `device-key.js`: `loadOrCreateDeviceKey(store)` makes an ECDSA P-256 key that is NON-EXTRACTABLE (it can sign but can never be read out) and returns its public half (SPKI, base64) for registration. A stored key that is readable-out or malformed is refused with `DEVICE_KEY_UNSAFE`, never replaced.
+- `idb-store.js`: keeps that key in IndexedDB as a key object. Nothing secret goes in `localStorage`.
+- `client.js`: `createSyncClient({baseUrl, deviceId, deviceKey, leasePublicKey, leaseKid})` gives `requestLease()`, `prepareIntent({kind, payload})` and `sendIntent(signedIntent)`. Every answer is a plain object with a `kind`: `lease`, `revoked`, `result`, `retry` (no network, time limit, server fault), `rejected` (the server did not accept the signature: unknown device, or the phone clock is more than 5 minutes off), `bad_request`, `invalid_response`, `invalid_lease` or `aborted`. Store the object `prepareIntent` returns in the queue and send that same record again on a retry; the server tells a retry from a new action by its key and nonce.
+- `lease.js`: `verifyLeaseToken` checks the lease offline against the one public key built into the app (ES256 only, key id checked). `evaluateLease({claims, nowMs, lastServerMs})` answers `full`, `expiring` (24 hours or less left), `read_only` (expired; unsynced work is kept), `suspect` (device clock more than 5 minutes behind the latest server time seen; read-only until it syncs), `revoked` (wipe) or `none`. `canWrite` and `mustWipe` turn that into the two decisions. The app must save the `lastServerMs` the answer returns and pass it back next time.
+
+Not built: the local encrypted database, the PIN or biometric unlock, the queue that stores and retries prepared actions, the sync centre screen, and the service worker. The ADR for encryption at rest (Playbook 10.6) is still to be decided. Checked only in Chromium; Safari and Firefox are not tested here.
 
 ## Not built yet
 
-The mail provider adapter and the entry point that runs `tick` (the playbook names no email provider), the logo, the authorised signature box and the stamp box (playbook 11.11), the CANCELLED watermark (the worker passes only the snapshot, not the status), the ZIP-of-all-PDFs download function and the phone-side signing code and the staff screens (React PWA),
+The mail provider adapter and the entry point that runs `tick` (the playbook names no email provider), the logo, the authorised signature box and the stamp box (playbook 11.11), the CANCELLED watermark (the worker passes only the snapshot, not the status), the ZIP-of-all-PDFs download function and the phone's local database, unlock and queue and the staff screens (React PWA),
 the retention setting, the signature, stamp and logo handling, and the two-connection concurrency test
 (the in-memory database used by the tests has a single connection, so row-locking under real concurrency is untested).
 
