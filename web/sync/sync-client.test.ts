@@ -221,7 +221,7 @@ test('C9 failures come back as plain outcomes: no network, server fault, refused
   const lease = (fetchFn: unknown, extra: Record<string, unknown> = {}) => phoneFor(P1, { fetch: fetchFn, ...extra });
   const reply = (status: number, body: unknown) => async () => new Response(typeof body === 'string' ? body : JSON.stringify(body), { status });
   const kinds: Array<[string, unknown, string]> = [
-    ['offline', async () => { throw new TypeError('fetch failed'); }, 'retry'], ['502', reply(502, { error: 'try_again' }), 'retry'], ['500', reply(500, 'oops'), 'retry'], ['429', reply(429, {}), 'retry'], ['408', reply(408, {}), 'retry'],
+    ['offline', async () => { throw new TypeError('fetch failed'); }, 'retry'], ['502', reply(502, { error: 'try_again' }), 'retry'], ['500', reply(500, 'oops'), 'retry'], ['429', reply(429, {}), 'retry'], ['408', reply(408, {}), 'retry'], ['409 dependency pending', reply(409, { error: 'dependency_pending' }), 'retry'],
     ['401', reply(401, { error: 'invalid_signature' }), 'rejected'], ['400', reply(400, { error: 'bad_request' }), 'bad_request'], ['404', reply(404, {}), 'bad_request'],
     ['200 no json', reply(200, 'hello'), 'invalid_response'], ['200 no lease', reply(200, { x: 1 }), 'invalid_response'], ['200 number lease', reply(200, { lease: 5 }), 'invalid_response'],
     ['200 bad token', reply(200, { lease: 'a.b.c' }), 'invalid_lease'],
