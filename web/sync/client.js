@@ -59,8 +59,8 @@ export function createSyncClient(o) {
     } finally { clearTimeout(timer); signal?.removeEventListener('abort', onAbort); }
   }
 
-  /** What an HTTP status other than 200 means. @param {number} status @returns {Failure} */
-  const failure = (status) => status === 401 ? { kind: 'rejected' } : status >= 400 && status < 500 && status !== 408 && status !== 429 ? { kind: 'bad_request' } : { kind: 'retry' };
+  /** What an HTTP status other than 200 means. 409 is the server saying the earlier action this one depends on has not arrived yet: try again later, never drop it. @param {number} status @returns {Failure} */
+  const failure = (status) => status === 401 ? { kind: 'rejected' } : status >= 400 && status < 500 && status !== 408 && status !== 409 && status !== 429 ? { kind: 'bad_request' } : { kind: 'retry' };
 
   /** Asks for a fresh lease. @param {{ signal?: AbortSignal }} [opts] @returns {Promise<LeaseOutcome>} */
   async function requestLease(opts = {}) {
