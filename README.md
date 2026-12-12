@@ -1,300 +1,268 @@
-// Tests for the phone-side sync client. The client talks to the REAL sync handler and the REAL database functions (PGlite, every migration, role
-// sync_service), so the signed texts, the lease and the ledger are checked end to end. Failure paths use fakes. Expected texts are literals written here.
-import { test, after } from 'node:test';
-import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import { PGlite } from '@electric-sql/pglite';
-import { handle, type SyncDeps } from '../../supabase/functions/sync/handler.ts';
-import { createSyncDb, type SqlClient } from '../../supabase/functions/sync/deps.ts';
-import { createLeaseSigner, verifySignature, importPublicKey } from '../../supabase/functions/sync/crypto.ts';
-import { createSyncClient, LEASE_REPLAY_WINDOW_S } from './client.js';
-import { createDeviceKey, loadOrCreateDeviceKey, signMessage } from './device-key.js';
-import { evaluateLease, verifyLeaseToken, canWrite, mustWipe, CLOCK_SKEW_MS, EXPIRY_WARNING_MS } from './lease.js';
-import { base64ToBytes, bytesToBase64Url } from './codec.js';
-import { intentMessage, leaseMessage } from './messages.js';
+# Hestrum DocGen
 
-const OWNER = '00000000-0000-0000-0000-0000000000a1';
-const ECDSA = { name: 'ECDSA', namedCurve: 'P-256' } as const;
-const enc = new TextEncoder();
+Quotations, invoices, receipts, credit notes and waybills for Hestrum Projects & Services Limited.
+Built step by step from the Hestrum DocGen Expert Prompt Playbook v6.0. This repository holds the tested database core and money engine so far.
+The staff screens and the other edge functions are not in this repository yet (see "Not built yet").
 
-// ---------------------------------------------------------------- a real database, as in the function's own tests
-const db = new PGlite();
-const nowSec = () => Math.floor(Date.now() / 1000);
-const as = async <T>(uid: string, role: string, fn: () => Promise<T>): Promise<T> => {
-  await db.exec(`select set_config('app.uid', '${uid}', false)`);
-  await db.exec(`select set_config('request.jwt.claims', '${JSON.stringify({ aal: 'aal2', amr: [{ method: 'totp', timestamp: nowSec() - 10 }] })}', false)`);
-  await db.exec(`set role ${role}`);
-  try { return await fn(); } finally { await db.exec('reset role'); await db.exec(`select set_config('app.uid', '', false)`); await db.exec(`select set_config('request.jwt.claims', '', false)`); }
-};
-const q = async (sql: string, params?: unknown[]) => (await db.query(sql, params)).rows as Record<string, any>[];
-const owner = (sql: string, params?: unknown[]) => as(OWNER, 'authenticated', () => q(sql, params));
-await db.exec(`
-  create schema auth;
-  create table auth.users(id uuid primary key);
-  create function auth.uid() returns uuid language sql stable as $$ select nullif(current_setting('app.uid', true), '')::uuid $$;
-  create role anon nologin; create role authenticated nologin;
-  grant usage on schema auth to anon, authenticated;
-  grant execute on function auth.uid() to anon, authenticated;
-  insert into auth.users(id) values ('${OWNER}');
-`);
-for (const f of fs.readdirSync(new URL('../../db/migrations/', import.meta.url)).sort()) await db.exec(fs.readFileSync(new URL(`../../db/migrations/${f}`, import.meta.url), 'utf8'));
-await db.exec(`
-  insert into commercial_config(trial_days, grace_days, reminder_days, price_notice_days) values (14, 7, '{30,7,1}', 30);
-  insert into plan_prices(effective_from, annual_fee_kobo) values ('2000-01-01', 100000000);
-  insert into profiles(user_id, full_name, role, role_id) values ('${OWNER}', 'Ngozi Eze', 'owner', (select id from roles where is_owner));
-  insert into business_settings(business_name, address, registration_number, tin, phone, vat_enabled, vat_rate_bp, bank_name, account_name, account_number)
-    values ('Hestrum Projects & Services Limited', '12 Example Road, Port Harcourt, Rivers State', 'RC 0000000', '00000000-0001', '+2348030000000', false, 750, 'Example Bank Plc', 'Hestrum Projects & Services Limited', '0000000000');
-  delete from subscription; insert into subscription(plan, current_period_end) values ('annual', '2099-01-01T00:00:00Z');
-`);
-const K = (await owner('select create_customer($1, $2) as id', ['Adaeze Okafor Ventures', '45 Sample Street, Port Harcourt']))[0]!.id as string;
-const wbDate = new Date(Date.now() + 2 * 864e5).toISOString().slice(0, 10);
-const draftWaybill = async (): Promise<string> => (await owner('select save_waybill_draft(null, $1::jsonb) as r', [JSON.stringify({ customer_id: K, delivery_date: wbDate, driver_name: 'Musa Bello', vehicle_number: 'abc123xy', receiver_name: 'Site Manager', lines: [{ description: 'Cement 50kg', qty_milli: '10000', unit: 'bags' }] })]))[0]!.r.id;
-const docStatus = async (id: string) => (await q('select status from documents where id = $1', [id]))[0]!.status as string;
-const ledger = async () => Number((await q('select count(*)::int as n from sync_intents'))[0]!.n);
+## What is in the repository
 
-// ---------------------------------------------------------------- the server side, as the handler sees it
-const sqlClient: SqlClient = { query: (text, params) => as('', 'sync_service', async () => ({ rows: await q(text, params) })) };
-const leasePair = await crypto.subtle.generateKey(ECDSA, true, ['sign', 'verify']);
-const LEASE_PRIV = Buffer.from(await crypto.subtle.exportKey('pkcs8', leasePair.privateKey)).toString('base64');
-const LEASE_PUB = Buffer.from(await crypto.subtle.exportKey('spki', leasePair.publicKey)).toString('base64');
-const KID = 'lease-test-1';
-const signer = await createLeaseSigner(LEASE_PRIV, KID);
-let clock = Date.now();
-const logs: string[] = [];
-const serverDeps: SyncDeps = { db: createSyncDb(sqlClient), lease: signer, now: () => clock, config: { allowedOrigin: 'https://app.example.com', windowSeconds: 300 },
-  logger: { info: (e, d) => logs.push(JSON.stringify({ e, d })), error: (e, d) => logs.push(JSON.stringify({ e, d })) } };
-/** The phone's fetch, wired straight to the handler. */
-const toServer = (async (url: string, init: RequestInit) => handle(new Request(url, init), serverDeps)) as unknown as typeof fetch;
-const BASE = 'https://x.example/functions/v1/sync';
+| Path | What it is | Playbook |
+| --- | --- | --- |
+| `src/money.ts`, `src/money.test.ts` | Money engine: integer kobo, basis points, quantity in thousandths, one rounding rule. Golden vectors G1 to G7, a 5,000-case property test | Section 8 |
+| `src/email/worker.ts`, `src/email/db.ts`, `src/email/worker.test.ts` | The email sender: sends the queued outbox messages, records the result, retries on the database's ladder; plus the job that queues reminders and alert emails. Provider-independent (mail provider, Owner address lookup and database are passed in) | 9.4, 10.4 |
+| `src/render/worker.ts`, `src/render/db.ts`, `src/render/worker.test.ts` | The PDF worker: claims render and preview jobs, has the PDF drawn, checks the result, stores it, and records it through the database. The PDF engine and the file storage are passed in | 7.3, 7.4, 10.5 |
+| `src/render/template.ts`, `src/render/words.ts`, `src/render/template.test.ts` | The document template: turns an issued snapshot or a draft preview payload into the A4 page (HTML) and the page footer for the PDF engine; amount in words | 7.6, 7.9, 11.5, 11.5a |
+| `src/render/engine.ts`, `src/render/engine.test.ts` | The PDF engine: prints the template's page in a locked-down headless Chromium with Inter embedded, and reads the finished PDF back for its page count and text | 7.3, 7.4 |
+| `src/render/storage.ts`, `src/render/main.ts`, `src/render/main.test.ts` | The program that runs the render worker once and exits: settings from environment variables, connection as `render_worker`, the PDF engine, and file storage on Supabase Storage | 7.3, 7.4, 10.5 |
+| `db/migrations/0000_profiles.sql` | Staff profiles, exactly one active Owner | 10.1 |
+| `db/migrations/0001_subscription.sql` | Annual-only subscription, access mode derived from dates, hidden Developer functions, maintenance log | 9, Appendix B |
+| `db/migrations/0002_roles_audit.sql` | Capability catalogue, roles, caps, four-eyes, fresh MFA, audit log | 10.1 |
+| `db/migrations/0003_money.sql` | The money engine again, in SQL, checked against the same vectors | 8 |
+| `db/migrations/0004_documents_issue.sql` | Business settings, customers, documents, frozen snapshots, numbering, issue | 7 |
+| `db/migrations/0005_drafts_customers.sql` | Draft save and submit, customer create and search | 7.2 |
+| `db/migrations/0006_payments_receipts.sql` | Payments, WHT, allocation, receipts, reversals, adjustments | 7.6 |
+| `db/migrations/0007_credit_notes.sql` | Credit notes | 7.7 |
+| `db/migrations/0008_waybills.sql` | Waybills: drafts, issue, delivery, cancel, dispatch quantities | 7.9 |
+| `db/migrations/0009_settings.sql` | Branding, VAT, prefixes, short-pay cap, 24-hour delayed bank-detail change | 9.x |
+| `db/migrations/0010_export.sql` | CSV exports (fresh MFA) and the PDF ZIP job | 9.9 |
+| `db/migrations/0011_sharing.sql` | Share links (token stored as a hash), preview, views, throttling | 7.8 |
+| `db/migrations/0012_render_worker.sql` | Render queue for the PDF worker: lease, retry, mismatch alerts, re-render | 7.4 |
+| `db/migrations/0013_sync.sql` | Offline devices, signed-intent ledger, waybill intents, Needs attention | 10.6, 12.6 |
+| `db/migrations/0014_sync_invoice.sql` | Offline invoice approval with the approved-total check | 10.6 |
+| `db/migrations/0015_draft_preview.sql` | Draft PDF preview with a DRAFT watermark and a 10-minute life | 7.4 |
+| `db/migrations/0016_waybill_list.sql` | Waybill list and search | 7.9 |
+| `db/migrations/0017_notifications.sql` | Email outbox, subscription reminders (30, 7, 1 days), owner alert emails and inbox, in-app banner | 9.4, 10.4 |
+| `db/migrations/0018_document_list.sql` | List and search of quotations, invoices, receipts and credit notes, with derived balance, payment state and overdue | 7 (document screens) |
+| `db/migrations/0019_reports.sql` | Owner dashboard numbers, receivables ageing with top customers, collections (capability reports.view) | roles table, Owner dashboard and Reports screens |
+| `db/migrations/0020_grants_hardening.sql` | Closes permissions Supabase leaves open by default (anonymous access to subscription helpers, the fee, a view, sequences) and closes the defaults for new objects | 9 (security) |
+| `db/migrations/0021_share_server_only.sql` | Closes the three customer share-link functions to visitors and signed-in people; only the server side (the service role, used by the share edge function) can call them, so a caller can no longer invent client keys to get around the rate limit | 7.5, 10.5 |
+| `db/migrations/0022_document_pdf_path.sql` | `document_pdf_path(document)`: the file path, number and status of an issued document's PDF, for the staff PDF link function. Only an active person who could open that document gets it; works in every subscription state; changes nothing. |
+| `db/migrations/0023_sync_device_key.sql` | `sync_device_key(device)`: a device's registered public key and whether it is revoked, for the sync edge function's signature check. Callable by `sync_service` only; changes nothing (not even last_seen_at). |
+| `db/migrations/0024_sync_contract.sql` | The 12.6 server contract: a `revision` number on every document; invoice approvals carry what the approver saw (base revision, VAT state, VAT rate, total) and are checked in the playbook's order after the authority checks (STALE_REVISION, then RATE_CHANGED, then TOTAL_CHANGED; the issue is rolled back so no number is used); `depends_on` between queued actions (DEPENDENCY_PENDING, DEPENDENCY_REJECTED); `sync_note_bad_signature` for INVALID_SIGNATURE security notes. Callable by `sync_service` only. | 10.6, 12.6 |
+| `supabase/functions/sync/crypto.ts`, `handler.ts`, `deps.ts`, `index.ts`, `sync.test.ts`, `scripts/make-lease-key.mjs` | The device sync function: signed lease requests and signed queued actions from the phone app (section 10.6, 12.6) | 10.6, 12.6 |
+| `web/sync/codec.js`, `messages.js`, `device-key.js`, `idb-store.js`, `lease.js`, `client.js`, `sync-client.test.ts`, `idb-store.test.ts` | The phone side of device sync: the non-extractable signing key and where it is kept, the signed texts, the offline lease check and the read-only / wipe rules, and the client that talks to the sync function | 10.6, 12.6 |
+| `db/tests/*.test.mjs` | One SQL test file per migration area; they run every migration in an in-memory Postgres (PGlite). `bootstrap.test.mjs` runs the bootstrap block from this README | Appendix B |
+| `.github/workflows/ci.yml` | Runs `npm test` on every push and pull request | |
 
-const registerPhone = async (name: string) => {
-  const key = await createDeviceKey();
-  const id = (await owner('select register_device($1, $2) as id', [name, key.publicKeySpki]))[0]!.id as string;
-  return { key, id };
-};
-const phoneFor = (p: { key: Awaited<ReturnType<typeof createDeviceKey>>; id: string }, over: Record<string, unknown> = {}) =>
-  createSyncClient({ baseUrl: BASE, deviceId: p.id, deviceKey: p.key, leasePublicKey: LEASE_PUB, leaseKid: KID, fetch: toServer, now: () => clock, ...over } as Parameters<typeof createSyncClient>[0]);
+Test files: `subscription`, `roles`, `money_sql`, `issue`, `drafts`, `payments`, `credit_notes`, `waybills`, `settings`, `export`, `sharing`, `render`, `sync`, `sync_invoice`, `sync_contract`, `preview`, `pdf_path`, `sync_key`, `waybill_list`, `notifications`, `document_list`, `reports`, `grants`, `bootstrap`.
 
-const P1 = await registerPhone('Ngozi phone');
-const P2 = await registerPhone('Old tablet');
-after(async () => { await db.close(); });
+## Requirements
 
-test('C1 the signed texts are exactly the wire format (written out here, not read from the code), and the server accepts what the phone signs', async () => {
-  assert.equal(leaseMessage('dev-1', 1700000000), 'hestrum-lease-v1\ndev-1\n1700000000');
-  assert.equal(intentMessage({ deviceId: 'dev-1', idempotencyKey: 'ik-12345', nonce: 'nc-12345', kind: 'waybill.issue', clientTime: '2026-12-09T10:00:00.000Z', payloadJson: '{"a":1}' }),
-    'hestrum-intent-v1\ndev-1\nik-12345\nnc-12345\nwaybill.issue\n2026-12-09T10:00:00.000Z\n{"a":1}');
-  const sig = await signMessage(P1.key, 'hello');
-  assert.match(sig, /^[A-Za-z0-9_-]{86}$/);
-  assert.equal(await verifySignature(P1.key.publicKeySpki, 'hello', sig), true);       // the server's check
-  assert.equal(await verifySignature(P1.key.publicKeySpki, 'hello!', sig), false);
-  assert.equal(await verifySignature(P2.key.publicKeySpki, 'hello', sig), false);
-});
+Node.js 22.18 or newer (the tests run TypeScript directly). PostgreSQL 15 or newer for the migrations (Supabase).
+The PDF engine tests print real PDFs and need the Chromium browser that Playwright uses. Install it once after `npm install`:
 
-test('C2 the device key cannot be read out, only the public half leaves; a stored key is reused; an unsafe stored key is refused, never replaced', async () => {
-  const k = await createDeviceKey();
-  assert.equal(k.privateKey.extractable, false); assert.equal(k.privateKey.type, 'private');
-  await assert.rejects(() => crypto.subtle.exportKey('pkcs8', k.privateKey));
-  assert.notEqual(await importPublicKey(k.publicKeySpki), null);                        // the server can read the public half
-  let saved: typeof k | null = null; let saves = 0;
-  const store = { load: async () => saved, save: async (x: typeof k) => { saved = x; saves++; }, clear: async () => { saved = null; } };
-  const first = await loadOrCreateDeviceKey(store);
-  const second = await loadOrCreateDeviceKey(store);
-  assert.equal(saves, 1); assert.equal(second.publicKeySpki, first.publicKeySpki);
-  const readable = await crypto.subtle.generateKey(ECDSA, true, ['sign', 'verify']);
-  const unsafe = { load: async () => ({ privateKey: readable.privateKey, publicKeySpki: first.publicKeySpki }), save: async () => { throw new Error('must not save'); }, clear: async () => {} };
-  await assert.rejects(() => loadOrCreateDeviceKey(unsafe), /DEVICE_KEY_UNSAFE/);
-  const junk = { load: async () => ({ privateKey: 'x', publicKeySpki: 'y' }) as never, save: async () => { throw new Error('must not save'); }, clear: async () => {} };
-  await assert.rejects(() => loadOrCreateDeviceKey(junk), /DEVICE_KEY_UNSAFE/);
-});
+```
+npx playwright install chromium
+```
 
-test('C3 a lease request is accepted by the real server; the phone checks the lease offline and finds it good for 7 days', async () => {
-  const phone = phoneFor(P1);
-  const r = await phone.requestLease();
-  assert.equal(r.kind, 'lease');
-  if (r.kind !== 'lease') return;
-  assert.equal(r.claims.user_id, OWNER); assert.equal(r.claims.device_id, P1.id); assert.equal(r.claims.max_offline_days, 7);
-  assert.equal((r.claims.exp as number) - (r.claims.iat as number), 7 * 86400);
-  const state = evaluateLease({ claims: r.claims, nowMs: clock, lastServerMs: null });
-  assert.equal(state.mode, 'full'); assert.equal(canWrite(state), true); assert.equal(mustWipe(state), false);
-  assert.ok(logs.every((l) => !l.includes(P1.key.publicKeySpki)));
-});
+## Run the tests
 
-test('C4 a queued action is signed on the phone and applied by the real database; sending the same record again never makes a second number', async () => {
-  const id = await draftWaybill();
-  const phone = phoneFor(P1);
-  const intent = await phone.prepareIntent({ kind: 'waybill.issue', payload: { document_id: id } });
-  const snapshot = JSON.stringify(intent);
-  const a = await phone.sendIntent(intent);
-  assert.equal(a.kind, 'result');
-  if (a.kind !== 'result') return;
-  assert.equal(a.result.status, 'applied'); assert.equal(a.result.duplicate, false); assert.equal(a.result.document_id, id); assert.match(a.result.number ?? '', /^[A-Z]+-/);
-  assert.equal(await docStatus(id), 'issued');
-  const before = await ledger();
-  const b = await phone.sendIntent(intent);
-  assert.equal(b.kind, 'result');
-  if (b.kind !== 'result') return;
-  assert.deepEqual(b.result, { ...a.result, duplicate: true });
-  assert.equal(await ledger(), before);
-  assert.equal(JSON.stringify(intent), snapshot);                                       // sending does not change the record
-});
+```
+npm install
+npm test
+```
 
-test('C5 each prepared action gets its own key and nonce, the text is signed as sent, and an action the server would refuse is refused on the phone first', async () => {
-  const phone = phoneFor(P1);
-  const a = await phone.prepareIntent({ kind: 'waybill.issue', payload: { document_id: 'x' } });
-  const b = await phone.prepareIntent({ kind: 'waybill.issue', payload: { document_id: 'x' } });
-  assert.notEqual(a.idempotency_key, b.idempotency_key); assert.notEqual(a.nonce, b.nonce); assert.notEqual(a.idempotency_key, a.nonce);
-  assert.equal(a.payload_json, '{"document_id":"x"}');
-  assert.equal(a.client_time, new Date(clock).toISOString());
-  assert.equal(await verifySignature(P1.key.publicKeySpki, ['hestrum-intent-v1', a.device_id, a.idempotency_key, a.nonce, a.kind, a.client_time, a.payload_json].join('\n'), a.signature), true);
-  const fixed = await phone.prepareIntent({ kind: 'waybill.cancel', payload: { document_id: 'y' }, idempotencyKey: 'my-own-key-001' });
-  assert.equal(fixed.idempotency_key, 'my-own-key-001');
-  const bad: Array<[string, any]> = [['kind upper', { kind: 'Waybill.Issue', payload: {} }], ['kind no dot', { kind: 'waybill', payload: {} }], ['array payload', { kind: 'waybill.issue', payload: [] }],
-    ['null payload', { kind: 'waybill.issue', payload: null }], ['too big', { kind: 'waybill.issue', payload: { pad: 'x'.repeat(9000) } }], ['short key', { kind: 'waybill.issue', payload: {}, idempotencyKey: 'abc' }],
-    ['key with space', { kind: 'waybill.issue', payload: {}, idempotencyKey: 'has a space here' }]];
-  for (const [name, input] of bad) await assert.rejects(() => phone.prepareIntent(input), /INTENT_/, name);
-  await assert.rejects(() => phone.sendIntent({ ...a, device_id: P2.id }), /INTENT_DEVICE_MISMATCH/);
-});
+`npm test` runs the type check, the money tests, the email sender tests, the render worker and template tests, the PDF engine and render program tests (real browser), then the SQL tests. It must exit with code 0.
+Single parts: `npm run typecheck`, `npm run test:money`, `npm run test:email`, `npm run test:render`, `npm run test:engine`, `npm run test:sql`. One file: `node db/tests/sync.test.mjs`.
 
-test('C6 a revoked device is told so by a SIGNED message the phone can check; the unsynced work it queued earlier is recorded as rejected', async () => {
-  const id = await draftWaybill();
-  const phone = phoneFor(P2);
-  const queued = await phone.prepareIntent({ kind: 'waybill.issue', payload: { document_id: id } });
-  await owner('select revoke_device($1)', [P2.id]);
-  const r = await phone.requestLease();
-  assert.equal(r.kind, 'revoked');
-  if (r.kind === 'revoked') { assert.equal(r.reason, 'DEVICE_REVOKED'); assert.equal(mustWipe(evaluateLease({ claims: r.claims, nowMs: clock, lastServerMs: null })), true); }
-  const s = await phone.sendIntent(queued);
-  assert.equal(s.kind, 'result');
-  if (s.kind === 'result') { assert.equal(s.result.status, 'rejected'); assert.equal(s.result.code, 'DEVICE_REVOKED'); }
-  assert.equal(await docStatus(id), 'draft');
-});
+## Apply the migrations
 
-test('C7 lease tokens: only one signed by the pinned key, with ES256, and the expected key id, is believed', async () => {
-  const token = await signer.sign({ a: 1 });
-  const [h, p, s] = token.split('.') as [string, string, string];
-  const json = (o: unknown) => bytesToBase64Url(enc.encode(JSON.stringify(o)));
-  const sign = async (priv: CryptoKey, text: string) => bytesToBase64Url(new Uint8Array(await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, priv, enc.encode(text))));
-  assert.deepEqual(await verifyLeaseToken(token, LEASE_PUB, KID), { a: 1 });
-  assert.deepEqual(await verifyLeaseToken(token, LEASE_PUB), { a: 1 });
-  assert.equal(await verifyLeaseToken(token, LEASE_PUB, 'other-kid'), null);
-  assert.equal(await verifyLeaseToken(token, P1.key.publicKeySpki), null);                              // another key
-  assert.equal(await verifyLeaseToken(`${h}.${json({ a: 2 })}.${s}`, LEASE_PUB), null);                 // edited claims
-  assert.equal(await verifyLeaseToken(`${json({ alg: 'none', kid: KID })}.${p}.`, LEASE_PUB), null);
-  const hs = json({ alg: 'HS256', kid: KID });
-  assert.equal(await verifyLeaseToken(`${hs}.${p}.${await sign(leasePair.privateKey, `${hs}.${p}`)}`, LEASE_PUB), null);   // right key and signature, wrong algorithm named
-  const arr = json([1]);
-  assert.equal(await verifyLeaseToken(`${h}.${arr}.${await sign(leasePair.privateKey, `${h}.${arr}`)}`, LEASE_PUB), null);   // validly signed but not an object
-  for (const bad of ['', 'a.b', 'a.b.c.d', '..', 'not a token', `${h}.${p}.${'A'.repeat(86)}`]) assert.equal(await verifyLeaseToken(bad, LEASE_PUB), null, bad);
-  assert.equal(await verifyLeaseToken(token, 'not base64!'), null);
-  assert.equal(await verifyLeaseToken(token, ''), null);
-  assert.equal(await verifyLeaseToken(undefined as never, LEASE_PUB), null);
-  assert.equal(base64ToBytes('ab+c/d-e'), null);
-});
+Run every file in `db/migrations/` in name order, once, on an empty Supabase project: `0000` to `0024`. Run them as the `postgres` role (the SQL Editor does): migration `0020` sets default privileges for objects that role creates later.
+Never edit a migration that has been applied; add a new numbered file instead.
+The migrations were tested on PGlite only, not yet on a hosted Supabase project. Apply them to a new project first and run the bootstrap below.
 
-test('C8 what the app may do: full, a warning in the last day, read-only after expiry, read-only when the clock has been wound back, wipe only on a signed revoke', () => {
-  const T = 1_800_000_000;                                                                              // issue time, epoch seconds
-  const claims = { revoked: false, iat: T, exp: T + 7 * 86400 };
-  const at = (ms: number, last: number | null = null, c: Record<string, unknown> | null = claims) => evaluateLease({ claims: c, nowMs: ms, lastServerMs: last });
-  const issued = T * 1000; const expiry = (T + 7 * 86400) * 1000;
-  assert.equal(at(issued).mode, 'full');
-  assert.equal(at(expiry - EXPIRY_WARNING_MS - 1).mode, 'full');
-  assert.equal(at(expiry - EXPIRY_WARNING_MS).mode, 'expiring');                                        // exactly 24 hours left already warns
-  assert.equal(at(expiry - 1).mode, 'expiring'); assert.equal(canWrite(at(expiry - 1)), true);
-  assert.equal(at(expiry - 1).msLeft, 1);
-  assert.equal(at(expiry).mode, 'read_only'); assert.equal(at(expiry).reason, 'LEASE_EXPIRED'); assert.equal(canWrite(at(expiry)), false);
-  assert.equal(mustWipe(at(expiry + 99 * 86400e3)), false);                                             // expiry never wipes
-  assert.equal(at(issued - CLOCK_SKEW_MS).mode, 'full');                                                // exactly 5 minutes behind is allowed
-  assert.equal(at(issued - CLOCK_SKEW_MS - 1).mode, 'suspect'); assert.equal(at(issued - CLOCK_SKEW_MS - 1).reason, 'CLOCK_ROLLBACK');
-  assert.equal(canWrite(at(issued - CLOCK_SKEW_MS - 1)), false);
-  assert.equal(at(issued + 3 * 86400e3, issued + 4 * 86400e3).mode, 'suspect');                         // a day behind the latest server time seen: read-only until it syncs
-  assert.equal(at(issued + 5 * 86400e3, issued + 5 * 86400e3 + CLOCK_SKEW_MS).mode, 'full');
-  assert.equal(at(issued + 5 * 86400e3, issued + 5 * 86400e3 + CLOCK_SKEW_MS + 1).mode, 'suspect');
-  const revoked = at(issued, null, { revoked: true, reason: 'USER_DEACTIVATED' });
-  assert.equal(revoked.mode, 'revoked'); assert.equal(revoked.reason, 'USER_DEACTIVATED'); assert.equal(mustWipe(revoked), true); assert.equal(canWrite(revoked), false);
-  assert.equal(at(issued, null, null).mode, 'none'); assert.equal(canWrite(at(issued, null, null)), false);
-  for (const odd of [{}, { revoked: false }, { revoked: 'no', iat: T, exp: T + 9 }, { revoked: false, iat: T, exp: T }, { revoked: false, iat: T, exp: 'x' }, { revoked: false, iat: 1.5, exp: 9 }]) {
-    assert.equal(at(issued, null, odd).mode, 'read_only', JSON.stringify(odd)); assert.equal(at(issued, null, odd).reason, 'LEASE_INVALID');
-  }
-});
+## Go-live bootstrap (done once, by the Developer, in the Supabase SQL editor)
 
-test('C9 failures come back as plain outcomes: no network, server fault, refused signature, bad request, junk answer, time limit, cancel', async () => {
-  const lease = (fetchFn: unknown, extra: Record<string, unknown> = {}) => phoneFor(P1, { fetch: fetchFn, ...extra });
-  const reply = (status: number, body: unknown) => async () => new Response(typeof body === 'string' ? body : JSON.stringify(body), { status });
-  const kinds: Array<[string, unknown, string]> = [
-    ['offline', async () => { throw new TypeError('fetch failed'); }, 'retry'], ['502', reply(502, { error: 'try_again' }), 'retry'], ['500', reply(500, 'oops'), 'retry'], ['429', reply(429, {}), 'retry'], ['408', reply(408, {}), 'retry'], ['409 dependency pending', reply(409, { error: 'dependency_pending' }), 'retry'],
-    ['401', reply(401, { error: 'invalid_signature' }), 'rejected'], ['400', reply(400, { error: 'bad_request' }), 'bad_request'], ['404', reply(404, {}), 'bad_request'],
-    ['200 no json', reply(200, 'hello'), 'invalid_response'], ['200 no lease', reply(200, { x: 1 }), 'invalid_response'], ['200 number lease', reply(200, { lease: 5 }), 'invalid_response'],
-    ['200 bad token', reply(200, { lease: 'a.b.c' }), 'invalid_lease'],
-  ];
-  for (const [name, f, kind] of kinds) assert.equal((await lease(f).requestLease()).kind, kind, name);
-  const intent = await phoneFor(P1).prepareIntent({ kind: 'waybill.issue', payload: {} });
-  const bad = (result: unknown) => lease(reply(200, { result }));
-  for (const [name, r] of [['no result', undefined], ['status odd', { status: 'weird', duplicate: false }], ['no duplicate', { status: 'applied' }], ['number is a number', { status: 'applied', duplicate: false, number: 5 }], ['duplicate is text', { intent_id: null, status: 'applied', code: null, document_id: null, number: null, duplicate: 'yes' }]] as const) {
-    assert.equal((await bad(r).sendIntent(intent)).kind, 'invalid_response', name);
-  }
-  const good = await lease(reply(200, { result: { intent_id: null, status: 'attention', code: 'X', document_id: null, number: null, duplicate: false } })).sendIntent(intent);
-  assert.deepEqual(good, { kind: 'result', result: { intent_id: null, status: 'attention', code: 'X', document_id: null, number: null, duplicate: false } });
-  const hang = (async (_u: string, init: RequestInit) => new Promise<Response>((_, reject) => { init.signal!.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError'))); })) as unknown;
-  assert.equal((await lease(hang, { timeoutMs: 20 }).requestLease()).kind, 'retry');                  // the time limit
-  const cancel = new AbortController();
-  let started!: () => void; const inFlight = new Promise<void>((r) => { started = r; });
-  const announcing = (async (u: string, init: RequestInit) => { started(); return (hang as (u: string, i: RequestInit) => Promise<Response>)(u, init); }) as unknown;
-  const pending = lease(announcing, { timeoutMs: 5000 }).requestLease({ signal: cancel.signal });
-  await inFlight; cancel.abort();                                                                        // cancelled while the request is on its way
-  assert.equal((await pending).kind, 'aborted');
-  let calls = 0;
-  const counting = (async () => { calls++; return new Response('{}'); }) as unknown;
-  assert.equal((await lease(counting).requestLease({ signal: AbortSignal.abort() })).kind, 'aborted');
-  assert.equal((await lease(counting).sendIntent(intent, { signal: AbortSignal.abort() })).kind, 'aborted');
-  assert.equal(calls, 0);                                                                                // already cancelled: nothing is sent
-  assert.equal((await lease(hang, { timeoutMs: 20 }).sendIntent(intent)).kind, 'retry');
-});
+Use the values frozen in the Phase 0 decision log (C2, C4 to C8). The numbers below are the draft values from Playbook section 1.
+Replace `OWNER-USER-ID` with the Owner's id from Authentication > Users after the Owner has been invited,
+and `DEVELOPER-USER-ID` with the Developer's id.
+This block is run by `db/tests/bootstrap.test.mjs` on every `npm test`, so it cannot drift from the migrations.
 
-test('C10 a lease that is not for this device, an old one replayed, or one with the wrong shape is refused', async () => {
-  const signClaims = (c: Record<string, unknown>) => signer.sign(c);
-  const t = Math.floor(clock / 1000);
-  const base = { v: 1, iss: 'hestrum-sync', revoked: false, device_id: P1.id, iat: t, exp: t + 3600 };
-  const ask = async (claims: Record<string, unknown>) => {
-    const token = await signClaims(claims);
-    return phoneFor(P1, { fetch: async () => new Response(JSON.stringify({ lease: token }), { status: 200 }) }).requestLease();
-  };
-  assert.equal((await ask(base)).kind, 'lease');
-  assert.equal((await ask({ ...base, device_id: P2.id })).kind, 'invalid_lease');                       // another device's lease
-  assert.equal((await ask({ ...base, device_id: undefined })).kind, 'invalid_lease');
-  assert.equal((await ask({ ...base, v: 2 })).kind, 'invalid_lease');
-  assert.equal((await ask({ ...base, iat: t - LEASE_REPLAY_WINDOW_S, exp: t + 10 })).kind, 'lease');     // exactly at the edge of the window
-  assert.equal((await ask({ ...base, iat: t - LEASE_REPLAY_WINDOW_S - 1, exp: t + 10 })).kind, 'invalid_lease');   // an old answer played back
-  assert.equal((await ask({ ...base, exp: t })).kind, 'invalid_lease');
-  assert.equal((await ask({ ...base, iat: undefined })).kind, 'invalid_lease');
-  assert.equal((await ask({ ...base, revoked: 'false' })).kind, 'invalid_lease');
-  const rev = await ask({ v: 1, revoked: true, reason: 'DEVICE_REVOKED', device_id: P1.id });
-  assert.equal(rev.kind, 'revoked');
-  assert.equal((await ask({ v: 1, revoked: true, reason: 'DEVICE_REVOKED', device_id: P2.id })).kind, 'invalid_lease');   // a revoke aimed at another phone does not wipe this one
-  const wrongKid = await createLeaseSigner(LEASE_PRIV, 'other-kid');
-  const token = await wrongKid.sign(base);
-  assert.equal((await phoneFor(P1, { fetch: async () => new Response(JSON.stringify({ lease: token }), { status: 200 }) }).requestLease()).kind, 'invalid_lease');
-});
+```sql
+-- 1. Frozen commercial configuration (draft values: trial 14 days, grace 7 days, reminders 30/7/1, price notice 30 days)
+insert into commercial_config (trial_days, grace_days, reminder_days, price_notice_days)
+values (14, 7, '{30,7,1}', 30);
 
-test('C11 each request carries only what the server needs: no cookies, no sign-in header, no referrer, no caching; the private key and signature text stay off the logs', async () => {
-  const seen: Array<{ url: string; init: RequestInit }> = [];
-  const spy = (async (url: string, init: RequestInit) => { seen.push({ url, init }); return handle(new Request(url, init), serverDeps); }) as unknown as typeof fetch;
-  const phone = phoneFor(P1, { fetch: spy, baseUrl: `${BASE}///` });
-  const id = await draftWaybill();
-  const intent = await phone.prepareIntent({ kind: 'waybill.issue', payload: { document_id: id } });
-  await phone.requestLease(); await phone.sendIntent(intent);
-  assert.deepEqual(seen.map((s) => s.url), [`${BASE}/lease`, `${BASE}/intent`]);
-  for (const { init } of seen) {
-    assert.equal(init.method, 'POST'); assert.equal(init.credentials, 'omit'); assert.equal(init.cache, 'no-store'); assert.equal(init.referrerPolicy, 'no-referrer');
-    assert.deepEqual(Object.keys(init.headers as object), ['Content-Type']);
-  }
-  assert.deepEqual(Object.keys(JSON.parse(seen[0]!.init.body as string)).sort(), ['device_id', 'signature', 'signed_at']);
-  assert.deepEqual(Object.keys(JSON.parse(seen[1]!.init.body as string)).sort(), ['client_time', 'device_id', 'idempotency_key', 'kind', 'nonce', 'payload_json', 'signature']);
-  assert.ok(logs.every((l) => !l.includes(intent.signature) && !l.includes(id)));
-});
+-- 2. Annual fee in kobo (C2 x 100). Draft value: 1,000,000 naira
+insert into plan_prices (effective_from, annual_fee_kobo) values ('2000-01-01', 100000000);
 
-test('C12 the sources hold no browser storage of secrets, no HTML injection, no eval, no jQuery', () => {
-  for (const f of ['codec.js', 'messages.js', 'device-key.js', 'idb-store.js', 'lease.js', 'client.js']) {
-    const src = fs.readFileSync(new URL(`./${f}`, import.meta.url), 'utf8').split('\n').filter((l) => !l.trim().startsWith('//') && !l.trim().startsWith('*')).join('\n');
-    for (const bad of [/localStorage/, /sessionStorage/, /document\.cookie/, /innerHTML/, /outerHTML/, /insertAdjacentHTML/, /\beval\s*\(/, /new Function/, /\bvar\s/, /jquery/i, /console\.(log|info|debug)/]) assert.doesNotMatch(src, bad, `${f}: ${bad}`);
-  }
-});
+-- 3. The Owner profile (exactly one)
+insert into profiles (user_id, full_name, role, role_id)
+values ('OWNER-USER-ID', 'Owner full name', 'owner', (select id from roles where is_owner));
+
+-- 4. Business settings (one row; nothing can be issued without it). The Owner then sets the address and contacts (Settings > Business) and the bank details (Settings > Bank; the first entry takes effect at once, later changes wait 24 hours). Nothing can be issued until bank details exist.
+insert into business_settings (business_name, address)
+values ('Hestrum Projects & Services Limited', 'Address to be set in Settings');
+
+-- 5. Start the subscription with the free trial (C4 = none). For included access, use an annual row instead (see 0001).
+insert into subscription (plan, trial_ends_at) values ('trial', now() + interval '14 days');
+
+-- 6. Register the Developer account as a platform admin (never a profile)
+insert into platform_admins (user_id) values ('DEVELOPER-USER-ID');
+```
+
+Afterwards the Owner signs in, sets a cap for the Cashier and Deputy approver roles (they have no authority until a cap is set),
+and assigns staff roles in Settings > Team.
+
+## Service roles (not covered by the tests on a hosted project)
+
+`0012` creates the role `render_worker`, `0013` creates `sync_service` and `0017` creates `email_worker`. All three are created with no login. Each can run only the functions named in its migration.
+To use them, the Developer gives each a login and a long random password in the Supabase SQL editor, and keeps the passwords in the edge function secrets,
+never in the repository: `alter role render_worker with login password '...';`, `alter role sync_service with login password '...';` and `alter role email_worker with login password '...';`.
+Whether the hosted pooler accepts these custom roles has not been tested here.
+
+## The email sender
+
+`src/email/worker.ts` exports `tick(deps)`, the whole job in one call. Run it every 5 minutes: it queues due subscription reminders and owner-alert emails (the database deduplicates, so running often is safe), then sends the queue in rounds of 10 messages.
+It connects as the `email_worker` role only (never the service key) and can call only the five outbox functions.
+
+- A message is marked sent only after the provider accepted it, and is never marked failed once it was accepted. Every send carries the fixed idempotency key `email-outbox-<id>`; a provider that honours that key will not deliver a message twice even if the program crashes between sending and recording.
+- Each send times out after 20 seconds, so a full batch finishes inside the database's 5 minute lease.
+- The Owner address is checked before use (one plain address; no line breaks, lists or display names), and subjects lose line breaks, so a header can never be injected.
+- Logs contain ids and outcomes only, never an address, a subject or a body.
+- `tick` returns `ok: false` when a message was sent but could not be recorded, or when queueing failed, and throws when the database cannot be reached, so the scheduler sees the run fail.
+
+The program is passed three things: the database (`pgStore(client)` over a connection as `email_worker`), the Owner address lookup (`staticDirectory(address)` is provided), and the mail provider (`Mailer`: one `send` function). The mail provider and the entry point that wires these together are not written yet because the playbook does not name a provider.
+
+## The render worker
+
+`src/render/worker.ts` exports `run(deps)`, the whole job in one call. Run it every minute or so. It connects as the `render_worker` role only (never the service key) and can call only the eight render and preview functions.
+Order of work: issued-document PDFs first, then draft previews (at most 20 jobs per run), then the stuck-job check, then the removal of expired preview files.
+
+- A PDF is checked before it is stored: it must start with `%PDF-`, be at most 15 MiB, have 1 to 200 pages, and come with its extracted text. The path is `pdf/<document>/<job>-<attempt>.pdf`, so a retry never overwrites an earlier file (storage must refuse to overwrite).
+- A job is drawn only within its database lease (5 minutes, timed from when the claim arrived on this machine). Drawing times out after 90 seconds or when the lease is nearly gone.
+- If the database refuses the result (job taken over, stale snapshot), the stored file is removed again (3 tries), and the job is failed with the reason, except when the lease was lost, which is left to the new owner of the job.
+- The first PDF of a document becomes the document's PDF. Later renders are verified by page count and extracted text, never byte for byte, and a mismatch raises an alert in the database.
+- The sweep can only ever remove files named `preview/<document>/<job>.pdf`; any other path in the database answer is refused, so an issued PDF can never be deleted by it.
+- Logs contain ids and outcomes only, never names, amounts or snapshot content.
+- `run` returns `ok: false` when a result could not be recorded or a check or sweep failed, and throws when the database cannot be reached.
+
+The program is passed: the database (`pgStore(client)` over a connection as `render_worker`), the PDF engine (`Engine.draw`: snapshot in, PDF bytes, page count and text out) and the file storage (`Storage.put`, `Storage.remove`).
+The playbook leaves the PDF engine and the host open ("worker decision" in section 12), so neither is written yet.
+
+## The document template
+
+`renderPage({ kind, documentType, data }, theme)` in `src/render/template.ts` returns `{ html, footer }` for the PDF engine to print. It draws the invoice, quotation, receipt, credit note and waybill from the snapshot exactly as the database froze it (`kind: 'issued'`), or an invoice or quotation from a draft preview payload (`kind: 'preview'`, with the DRAFT watermark and no number).
+
+- Every text from the snapshot is escaped, and the page carries a policy that allows no scripts, no network and no frames.
+- Item tables and totals are fully bordered grids: collapsed borders, a repeating header, rows that never split, a thick totals grid kept together. Text is never smaller than 9 pt (8 pt only in the footer).
+- Money is only formatted, never calculated: whole-kobo digit strings in, text out. A value that is not digits, a missing field or a wrong type throws `TEMPLATE_DATA_INVALID`, so the job fails visibly.
+- Nothing depends on the clock, so the same snapshot always gives the same text (a re-render is checked by its text).
+- The waybill carries no money anywhere. Its quantities are grouped by unit.
+- The footer carries "Prepared by", the issue date, a thank-you line, the optional credit line and "Page X of Y" (the engine fills the page numbers).
+- The brand colours (`#RRGGBB`) and the credit line text are passed in as `theme`; the playbook gives neither a value.
+
+Known gaps: the footer shows the issue date but not the issue time, because the snapshot stores only the date; the discount row shows the amount but not its percentage, because the snapshot stores only the amount.
+
+## The PDF engine
+
+`createPdfEngine({ theme })` in `src/render/engine.ts` gives the render worker its `Engine`: `draw(input, signal)` returns the PDF bytes, the page count and the text of what was really printed (read back from the PDF itself with pdf.js). Call `close()` when the program ends.
+
+- The template builds the page; bad data is refused before any browser starts.
+- Each document is printed in its own fresh browser context, with JavaScript off and every network request refused. A page that tries to load anything fails the job with `NETWORK_BLOCKED` (the page also carries a policy that forbids it).
+- The Chromium sandbox is on. Switch it off only inside a container that cannot run it: `createPdfEngine({ theme, chromiumSandbox: false })`. The tests do the same when the environment variable `ENGINE_TEST_NO_SANDBOX=1` is set.
+- Inter (regular and bold, Latin and Latin Extended, which holds the naira sign) is embedded from the `@fontsource/inter` package, so a PDF looks the same on every machine.
+- Page size is A4 with the footer in the bottom margin: "Prepared by", issue date, thank-you line, optional credit line, and "Page X of Y".
+- A drawing that is aborted (the job's time or lease ran out) stops at once and the browser is ready for the next one. If the browser dies, the next draw starts a new one.
+
+The theme (`brand`, `brandLight` as `#RRGGBB`, and `creditText`) is passed in because the playbook gives no values for them.
+
+## Running the render worker
+
+`node src/render/main.ts` runs the worker once and exits. Start it from any scheduler about every minute (a cron job, a platform scheduler). Each run is safe to overlap with another: the database hands every job to one worker only.
+It needs the Chromium browser (`npx playwright install chromium`) and these environment variables. Keep their values in the host's secret store, never in the repository:
+
+| Variable | Meaning |
+|---|---|
+| `RENDER_DATABASE_URL` | `postgres://` address, logged in as the `render_worker` role (see "Service roles"). The program refuses to run as any other role |
+| `SUPABASE_URL` | The project address, `https://<project>.supabase.co` |
+| `STORAGE_TOKEN` | The token used to write PDFs to the bucket |
+| `STORAGE_BUCKET` | The name of the private bucket (it must already exist) |
+| `BRAND_COLOUR`, `BRAND_LIGHT_COLOUR` | `#RRGGBB`: the table header fill and the Total row fill |
+| `CREDIT_TEXT` | Optional. For example `Prepared with Hestrum DocGen`. Leave unset while the credit is off |
+| `RENDER_CHROMIUM_SANDBOX` | Optional. `1` (default) or `0`, only inside a container that cannot run the sandbox |
+| `RENDER_DEADLINE_MS` | Optional, 10000 to 3600000, default 600000. The whole run is stopped after this long |
+
+Exit codes: `0` all good; `1` the run finished but a result could not be recorded, or a stored file was left behind (the log line `ORPHAN_FILES` names it); `2` wrong settings, no connection, or not the `render_worker` role; `3` the database failed during the run; `4` the run passed its deadline. Make the scheduler alert on anything but `0`.
+Logs are one JSON line per event with ids and outcomes only. A wrong setting is reported by its name, never its value.
+
+Storage (`src/render/storage.ts`): every upload says `x-upsert: false`, and any answer other than a clean success fails the upload, so a file is never overwritten. Only names of the form `pdf/<document id>/<name>.pdf` and `preview/<document id>/<name>.pdf` are accepted.
+Which token to use is the Developer's decision. The service key works; a token that can write only to this one bucket is safer, but whether the hosted project accepts one has not been tested here.
+How the hosted Storage service answers a duplicate upload is not documented in the pages I could read; the code does not depend on it (any non-success fails the upload, and every file name already carries the job number and attempt).
+
+## The customer share function (`supabase/functions/share/`)
+
+`handler.ts` holds every rule and uses only web-standard APIs; `deps.ts` makes the real database and Storage calls with plain `fetch`; `index.ts` only starts `Deno.serve`. `share.test.ts` (22 tests) runs the handler against fakes and `deps.ts` against a local fake HTTP server. `index.ts` is not run by the tests (Deno is not part of the test setup).
+
+Routes (all under `/functions/v1/share`): `POST /resolve` and `POST /view` take `{"token": "<64 hex characters>"}`; `GET /preview/<token>` gives chat and social link previews (business name and document type only).
+Rules: the client key is a keyed hash of the caller's address made on the server (callers cannot choose it); the PDF link is signed for at most 600 seconds and only after the database accepts the token; unknown, revoked, expired and malformed links all give the same 404; a rate limit gives 429; programs that fetch links on their own (chat previews, crawlers, scanners, no User-Agent) get the bare preview, are refused on `/resolve` and are never counted on `/view`; the token and the caller's address are never logged (a short hash prefix of the token is); every answer is `no-store`, `no-referrer`, `noindex` and cannot be framed.
+
+Settings (`supabase secrets set NAME=value`; `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` are provided by the platform): `SHARE_ALLOWED_ORIGIN` (the customer page address), `SHARE_CLIENT_PEPPER` (random, at least 32 characters; changing it resets everyone's rate-limit and view history), `SHARE_BUCKET`, optional `SHARE_CLIENT_IP_HEADER` (default `cf-connecting-ip`) and `SHARE_TRUSTED_PROXY_HOPS` (default 1).
+Deploy with `supabase functions deploy share --no-verify-jwt` (customers have no account). Before going live, check that the header named in `SHARE_CLIENT_IP_HEADER` is really set by your platform and cannot be set by the caller; if it were, the rate limit could be dodged.
+Not verified against a hosted project: the exact answer shape of the Storage "sign" call. The code accepts only the documented shape and fails closed ("try again") on anything else.
+
+## The customer share page (`web/share/`)
+
+Three files the customer's browser loads: `index.html`, `share.css`, `share.js`, plus `format.js` (money, dates, the WhatsApp link and the page content built from the issued snapshot; no DOM, no network). It follows Google Modern Web Guidance (native elements, no libraries, ES modules, nothing stored in the browser). `web/share/share.test.ts` checks it against real snapshots from the real migrations and in real Chromium (`npm run test:web`; set `ENGINE_TEST_NO_SANDBOX=1` inside a container that cannot run the Chromium sandbox).
+
+The link is `https://<page address>/<folder>/index.html#<64 character token>`. The token sits after the `#`, so no server, log or referrer ever receives it. The page asks the share function for the document, shows it, and sends one view beacon only while the page is visible to a person. It shows: business details, document title and dates, customer, the item grid (scrolls inside its own box on a phone), totals, bank details with Copy account number (invoices and quotations only), Download PDF, Message us on WhatsApp (only when the business phone is a Nigerian number it can turn into a WhatsApp link), notes. A cancelled document says so in words and offers no download or bank details. Before the 10 minute download link runs out the page offers a fresh one.
+Before going live: open `index.html` and set `content` of the `share-api` meta tag to the address of the share function (for example `https://YOUR-PROJECT.supabase.co/functions/v1/share`, no trailing slash), and set `SHARE_ALLOWED_ORIGIN` of the share function to the address the page is served from. Serve the folder over https only. If your host lets you set headers, add `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff`, `X-Robots-Tag: noindex` and `Content-Security-Policy: frame-ancestors 'none'` (a meta tag cannot set the last one).
+Known limits: chat apps (WhatsApp, Slack) cannot see a `#` token, so a pasted link previews as this static page, not with the business name; giving them the business-name preview means serving links through the share function's `/preview/<token>` route, a hosting decision the playbook does not make. The page has no business colours or logo yet (no values in the playbook, and no logo until 11.11), and no amount in words (the PDF has it). The WhatsApp message text ("Hello, I am writing about Invoice ...") is mine, not the playbook's.
+
+## The staff PDF link function (`supabase/functions/pdf-link/`)
+
+`handler.ts` holds the rules, `deps.ts` makes the real database and Storage calls, `index.ts` only starts `Deno.serve`; `pdf-link.test.ts` (15 tests) runs the handler against the real database functions and the service layer against a local fake server. `index.ts` is not run by the tests (Deno is not part of the test setup).
+
+A signed-in staff member sends `POST` with `Authorization: Bearer <their access token>` and one of `{"kind":"document","document_id":"<uuid>"}` or `{"kind":"preview","job_id":<number>}`. The answer is `{kind, url, expires_in, filename}`: a signed link that lives 600 seconds at most. A preview link is cut to the time the preview has left (and refused when under 5 seconds are left).
+Rules: the database is asked AS THE CALLER with the caller's own token (functions `document_pdf_path`, migration 0022, and `preview_storage_path`), so the app's own rules decide who gets which file; only after the database says yes does the function use the service key, and only to sign that one path. A person without rights and a document that does not exist both get `404 not_found`; a PDF not drawn yet gets `409 not_ready`; a visitor token gets `403`; no or a bad token gets `401`. The path from the database must be a clean `pdf/<that document>/<name>.pdf` (or `preview/<id>/<name>.pdf`) or nothing is signed. Sign-in tokens, paths and document ids are never logged. Downloading works in every subscription state (it is a read).
+Settings (`supabase secrets set NAME=value`; `SUPABASE_URL`, `SUPABASE_ANON_KEY` and `SUPABASE_SERVICE_ROLE_KEY` are provided by the platform): `PDF_LINK_ALLOWED_ORIGIN` (the address the staff app is served from), `PDF_BUCKET` (the bucket the PDF worker uploads to). Deploy with the platform's sign-in check on (the default): `supabase functions deploy pdf-link`.
+Not verified against a hosted project: the exact error body PostgREST gives for a raised exception, the Storage "sign" answer shape, and that a function may import `../share/deps.ts` from its sibling folder at deploy time (if the deploy refuses, copy that file into `supabase/functions/_shared/` and change the import in `deps.ts`). No per-person rate limit and no download audit row exist (the playbook asks for neither). The ZIP of every issued PDF (9.8) is not served here: its worker is not built.
+
+## The device sync function (`supabase/functions/sync/`)
+
+`handler.ts` holds the rules, `crypto.ts` checks device signatures and signs leases, `deps.ts` makes the real database calls, `index.ts` only starts `Deno.serve`; `sync.test.ts` (17 tests) runs the handler against the real database functions as the `sync_service` role, with real ECDSA keys. `index.ts` is not run by the tests (Deno is not part of the test setup) and is not type-checked (it imports `npm:pg`).
+
+Two routes, both `POST` with a JSON body and no sign-in header (the signature is the proof of identity):
+- `/lease`: `{device_id, signed_at, signature}`. `signed_at` is epoch seconds and must be within 300 seconds of the server clock. The answer is `{lease}`, a standard ES256 JWS token the app can verify offline with the public key printed by `scripts/make-lease-key.mjs`. A revoked device or a deactivated user gets a SIGNED `{revoked:true, reason}` lease, so the app wipes itself only on a genuine message.
+- `/intent`: `{device_id, idempotency_key, nonce, kind, client_time, payload_json, signature}`. `payload_json` is the exact JSON text that was signed (max 8,192 characters). The answer is `{result:{intent_id, status, code, document_id, number, duplicate}}`; `status` is applied, ignored, attention or rejected, and a retry of the same key returns the same result with `duplicate:true`. A `409 dependency_pending` means the action named in the payload's `depends_on` has not reached the server yet: nothing was recorded, and the app sends it again after the earlier one.
+
+How the playbook's 12.6 result codes appear: APPLIED is `status: applied`; DUPLICATE is `duplicate: true`; STALE_REVISION, RATE_CHANGED, TOTAL_CHANGED, ACCESS_GRACE, ACCESS_EXPIRED, FOUR_EYES and DEPENDENCY_REJECTED (and the others the database raises) arrive in `code` with `status` attention or rejected; CAPABILITY_REVOKED and DEVICE_REVOKED are `rejected`. INVALID_SIGNATURE is the identical `401`; for a registered device the server also writes one audit note an hour (kind only) for the Owner. Not built yet: `sync_pull` (what the phone downloads, including each document's `revision`) and payment intents.
+
+What the device signs (ECDSA P-256 / SHA-256, 64 byte IEEE P1363 signature, base64url, 86 characters), with `\n` as a line break:
+- lease: `hestrum-lease-v1`, device id, signed_at
+- intent: `hestrum-intent-v1`, device id, idempotency key, nonce, kind, client time, payload_json exactly as sent
+
+The registered public key may be SPKI or the raw 65 byte point, in base64 or base64url. An unknown device, a wrong key, an altered field, a stale time and a malformed signature all get the same `401 invalid_signature`; a bad request shape gets `400`; a database fault gets `502 try_again`. Logs carry only an 8 character device prefix and a bare error code, never the payload, the signature or the key.
+
+Set up once:
+1. `node scripts/make-lease-key.mjs <key-id>` prints `LEASE_KEY_ID`, `LEASE_SIGNING_KEY` (secret) and `LEASE_PUBLIC_KEY` (goes into the app).
+2. In the SQL editor, as the owner of the database: `alter role sync_service with login password '<long random password>';` The function connects to Postgres directly as that role (PostgREST cannot switch to it); use the pooled connection string with that user.
+3. `supabase secrets set SYNC_DB_URL=... LEASE_SIGNING_KEY=... LEASE_KEY_ID=... SYNC_ALLOWED_ORIGIN=<the address the staff app is served from>`
+4. `supabase functions deploy sync --no-verify-jwt` (a phone with an expired session must still be able to ask; the signature is the check).
+
+Not verified against a hosted project: `npm:pg` inside a Deno edge function, and that a function may import `../share/deps.ts` from its sibling folder at deploy time. No rate limit exists on this function. The phone-side code is in `web/sync/`.
+
+## The phone side of device sync (`web/sync/`)
+
+Plain ES modules with no page and no framework, so any screen can use them. `sync-client.test.ts` (12 tests, one of them now also covering the 409 answer) runs the client against the real sync handler and real database functions; `idb-store.test.ts` (1 test) runs the key store in a real Chromium, which the test setup already needs for the PDF engine (set `ENGINE_TEST_NO_SANDBOX=1` inside a container).
+
+- `device-key.js`: `loadOrCreateDeviceKey(store)` makes an ECDSA P-256 key that is NON-EXTRACTABLE (it can sign but can never be read out) and returns its public half (SPKI, base64) for registration. A stored key that is readable-out or malformed is refused with `DEVICE_KEY_UNSAFE`, never replaced.
+- `idb-store.js`: keeps that key in IndexedDB as a key object. Nothing secret goes in `localStorage`.
+- `client.js`: `createSyncClient({baseUrl, deviceId, deviceKey, leasePublicKey, leaseKid})` gives `requestLease()`, `prepareIntent({kind, payload})` and `sendIntent(signedIntent)`. Every answer is a plain object with a `kind`: `lease`, `revoked`, `result`, `retry` (no network, time limit, server fault), `rejected` (the server did not accept the signature: unknown device, or the phone clock is more than 5 minutes off), `bad_request`, `invalid_response`, `invalid_lease` or `aborted`. Store the object `prepareIntent` returns in the queue and send that same record again on a retry; the server tells a retry from a new action by its key and nonce.
+- `lease.js`: `verifyLeaseToken` checks the lease offline against the one public key built into the app (ES256 only, key id checked). `evaluateLease({claims, nowMs, lastServerMs})` answers `full`, `expiring` (24 hours or less left), `read_only` (expired; unsynced work is kept), `suspect` (device clock more than 5 minutes behind the latest server time seen; read-only until it syncs), `revoked` (wipe) or `none`. `canWrite` and `mustWipe` turn that into the two decisions. The app must save the `lastServerMs` the answer returns and pass it back next time.
+
+Not built: the local encrypted database, the PIN or biometric unlock, the queue that stores and retries prepared actions, the sync centre screen, and the service worker. The ADR for encryption at rest (Playbook 10.6) is still to be decided. Checked only in Chromium; Safari and Firefox are not tested here.
+
+## Not built yet
+
+The mail provider adapter and the entry point that runs `tick` (the playbook names no email provider), the logo, the authorised signature box and the stamp box (playbook 11.11), the CANCELLED watermark (the worker passes only the snapshot, not the status), the ZIP-of-all-PDFs download function and the phone's local database, unlock and queue and the staff screens (React PWA),
+the retention setting, the signature, stamp and logo handling, and the two-connection concurrency test
+(the in-memory database used by the tests has a single connection, so row-locking under real concurrency is untested).
+
+## Rules this code follows
+
+- Money is always whole kobo as `bigint`. No floating point anywhere.
+- Identity and role come from the server session, never from anything the browser sends.
+- Access mode (full, read only, blocked) is derived from dates with the database clock.
+- Audit, maintenance, price, payment, snapshot and sync-ledger records cannot be updated or deleted.
+- Every change goes through a function that checks the capability first; tables are not writable by staff directly.
