@@ -80,10 +80,10 @@ const LEASE_PUB = Buffer.from(await crypto.subtle.exportKey('spki', leaseKeyPair
 const signer = await createLeaseSigner(LEASE_PRIV, 'lease-test-1');
 
 let clock = Date.now();
-type Counts = { key: number; claims: number; apply: number };
+type Counts = { key: number; claims: number; apply: number; note: number };
 const counted = (inner: SyncDb): { db: SyncDb; n: Counts } => {
-  const n: Counts = { key: 0, claims: 0, apply: 0 };
-  return { n, db: { deviceKey: (i) => { n.key++; return inner.deviceKey(i); }, leaseClaims: (i) => { n.claims++; return inner.leaseClaims(i); }, applyIntent: (a) => { n.apply++; return inner.applyIntent(a); } } };
+  const n: Counts = { key: 0, claims: 0, apply: 0, note: 0 };
+  return { n, db: { deviceKey: (i) => { n.key++; return inner.deviceKey(i); }, leaseClaims: (i) => { n.claims++; return inner.leaseClaims(i); }, applyIntent: (a) => { n.apply++; return inner.applyIntent(a); }, noteBadSignature: (i, k) => { n.note++; return inner.noteBadSignature(i, k); } } };
 };
 const make = (inner: SyncDb = realDb, logs: string[] = []): { deps: SyncDeps; n: Counts; logs: string[] } => {
   const c = counted(inner);
@@ -275,7 +275,7 @@ test('Y12 failures are mapped without detail: database down 502, an unknown devi
   const body = await intentBody({ dev: D1, payload: { document_id: GHOST, secret_note: 'PAYLOAD-SECRET' } });
   const lease = await leaseBody(D1);
   const key = { publicKey: D1.spki, revoked: false };
-  const fakeDb = (over: Partial<SyncDb>): SyncDb => ({ deviceKey: async () => key, leaseClaims: async () => ({}), applyIntent: async () => ({}), ...over });
+  const fakeDb = (over: Partial<SyncDb>): SyncDb => ({ deviceKey: async () => key, leaseClaims: async () => ({}), applyIntent: async () => ({}), noteBadSignature: async () => {}, ...over });
   const run = async (route: string, b: unknown, over: Partial<SyncDb>) => { const logs: string[] = []; const { deps } = make(fakeDb(over), logs); return { res: await handle(post(route, b), deps), logs }; };
   const claims = { revoked: false, device_id: D1.id, user_id: OWNER, issued_at: '2026-12-09T10:00:00+00:00', expires_at: '2026-12-16T10:00:00+00:00' };
   const cases: Array<[string, string, unknown, Partial<SyncDb>, number]> = [
@@ -283,6 +283,7 @@ test('Y12 failures are mapped without detail: database down 502, an unknown devi
     ['device vanished', 'intent', body, { applyIntent: async () => { throw new Error('DEVICE_UNKNOWN'); } }, 401],
     ['invalid nonce', 'intent', body, { applyIntent: async () => { throw new Error('NONCE_INVALID'); } }, 400],
     ['db crash', 'intent', body, { applyIntent: async () => { throw new Error('boom PAYLOAD-SECRET'); } }, 502],
+    ['dependency pending', 'intent', body, { applyIntent: async () => { throw new Error('DEPENDENCY_PENDING'); } }, 409],
     ['odd status', 'intent', body, { applyIntent: async () => ({ status: 'weird' }) }, 502],
     ['no status', 'intent', body, { applyIntent: async () => ({}) }, 502],
     ['claims not boolean', 'lease', lease, { leaseClaims: async () => ({ ...claims, revoked: 'no' }) }, 502],
@@ -325,6 +326,52 @@ test('Y13 the lease signature checks: both public key formats and both base64 fo
   await assert.rejects(() => createLeaseSigner(LEASE_PRIV, 'bad kid!'), /key id/);
 });
 
+test('Y16 a bad signature from a KNOWN device is noted once for the Owner (kind only), the answer stays the identical 401; unknown devices, malformed signatures and failed notes change nothing', async () => {
+  const before = Number((await q("select count(*)::int as n from audit_log where action = 'SYNC_SIGNATURE_REJECTED'"))[0]!.n);
+  const { deps, n } = make();
+  const T = await newDevice(owner, 'Tamper phone');                                  // earlier tests already tripped the hourly limit for D1 to D4
+  const good = await intentBody({ dev: T, payload: { document_id: GHOST }, kind: 'waybill.deliver' });
+  const forged = { ...good, signature: (await intentBody({ dev: D1, payload: {} })).signature };
+  const res = await handle(post('intent', forged), deps);
+  assert.equal(res.status, 401); assert.equal(await res.text(), SAME_401);
+  assert.equal(n.note, 1); assert.equal(n.apply, 0);
+  const rows = await q("select actor, subject, after from audit_log where action = 'SYNC_SIGNATURE_REJECTED' order by id");
+  assert.equal(rows.length, before + 1);
+  assert.deepEqual([rows.at(-1)!.actor, rows.at(-1)!.subject, rows.at(-1)!.after], [OWNER, T.id, { kind: 'waybill.deliver', device_name: 'Tamper phone' }]);
+  // The same device again within the hour: the call is made, the database keeps one row.
+  await handle(post('intent', forged), deps);
+  assert.equal(Number((await q("select count(*)::int as n from audit_log where action = 'SYNC_SIGNATURE_REJECTED'"))[0]!.n), before + 1);
+  // A lease request with a bad signature is noted without a kind.
+  const T2 = await newDevice(owner, 'Tamper phone 2');
+  const lb = await leaseBody(T2); const l2 = await handle(post('lease', { ...lb, signature: (await leaseBody(D1)).signature }), deps);
+  assert.equal(l2.status, 401); assert.equal(await l2.text(), SAME_401);
+  assert.equal((await q("select after from audit_log where action = 'SYNC_SIGNATURE_REJECTED' and subject = $1", [T2.id]))[0]!.after.kind, null);
+  // Unknown device and malformed signature: no note at all.
+  const k = n.note;
+  assert.equal((await handle(post('intent', { ...good, device_id: GHOST }), deps)).status, 401);
+  assert.equal((await handle(post('intent', { ...good, signature: 'A'.repeat(85) }), deps)).status, 401);
+  assert.equal(n.note, k);
+  // If noting fails, the phone still gets the same 401 and the failure is logged as a bare code.
+  const logs: string[] = [];
+  const failing = make({ ...realDb, noteBadSignature: async () => { throw new Error('boom PAYLOAD-SECRET'); } }, logs);
+  const r3 = await handle(post('intent', forged), failing.deps);
+  assert.equal(r3.status, 401); assert.equal(await r3.text(), SAME_401);
+  assert.ok(logs.some((x) => x.includes('"step":"note"')) && logs.every((x) => !x.includes('PAYLOAD-SECRET')));
+});
+
+test('Y17 the real database answers DEPENDENCY_PENDING and the handler turns it into 409 with nothing recorded; once the earlier action is applied the same request is accepted', async () => {
+  const { deps } = make();
+  const id = await draftWaybill();
+  const first = await intentBody({ dev: D1, payload: { document_id: id }, ik: 'dep-first-0001' });
+  const second = await intentBody({ dev: D1, kind: 'waybill.deliver', payload: { document_id: id, receiver_name: 'Kunle Bello', delivered_at: new Date().toISOString(), depends_on: 'dep-first-0001' }, ik: 'dep-second-0001' });
+  const l0 = await ledger();
+  const res = await handle(post('intent', second), deps);
+  assert.equal(res.status, 409); assert.deepEqual(await bodyOf(res), { error: 'dependency_pending' });
+  assert.equal(await ledger(), l0);
+  assert.equal((await bodyOf(await handle(post('intent', first), deps))).result.status, 'applied');
+  assert.equal(await ledger(), l0 + 1);
+});
+
 test('Y14 the database adapter refuses answers that are not what the functions promise, and maps an unknown device to null', async () => {
   const fake = (rows: unknown): SqlClient => ({ query: async () => ({ rows: rows as Record<string, unknown>[] }) });
   const fail = (msg: string): SqlClient => ({ query: async () => { throw new Error(msg); } });
@@ -338,6 +385,7 @@ test('Y14 the database adapter refuses answers that are not what the functions p
   await assert.rejects(() => createSyncDb(fake([{ r: { device_id: D1.id, revoked: false } }])).leaseClaims(D1.id), /SYNC_ANSWER_INVALID/);
   await assert.rejects(() => createSyncDb(fake([{ r: { device_id: D1.id, revoked: false, user_id: 'x', access: {}, subscription: {} } }])).leaseClaims(D1.id), /SYNC_ANSWER_INVALID/);
   await assert.rejects(() => createSyncDb(fake([{ r: { intent_id: 'x' } }])).applyIntent({ deviceId: D1.id, idempotencyKey: 'a'.repeat(8), nonce: 'b'.repeat(8), kind: 'waybill.issue', payload: {}, clientTime: new Date().toISOString() }), /SYNC_ANSWER_INVALID/);
+  await createSyncDb(fake([])).noteBadSignature(D1.id, null);                        // answers nothing, and never throws on an empty answer
   assert.deepEqual(await createSyncDb(fake([{ r: { device_id: D1.id, revoked: true, reason: 'DEVICE_REVOKED' } }])).leaseClaims(D1.id), { device_id: D1.id, revoked: true, reason: 'DEVICE_REVOKED' });
 });
 
