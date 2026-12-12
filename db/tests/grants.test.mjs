@@ -178,7 +178,7 @@ await t('G3 each service role can run exactly its own functions, and none of the
   const expected = {
     render_worker: ['preview_claim_job()', 'preview_complete(bigint,integer,text,integer)', 'preview_fail(bigint,integer,text)', 'preview_sweep()',
       'render_check_stuck()', 'render_claim_job()', 'render_complete(bigint,integer,text,text,integer,text,text)', 'render_fail(bigint,integer,text)'],
-    sync_service: ['sync_apply_intent(uuid,text,text,text,jsonb,timestamp with time zone)', 'sync_device_key(uuid)', 'sync_lease_claims(uuid)'],
+    sync_service: ['sync_apply_intent(uuid,text,text,text,jsonb,timestamp with time zone)', 'sync_device_key(uuid)', 'sync_lease_claims(uuid)', 'sync_note_bad_signature(uuid,text)'],
     service_role: ['record_share_view(text,text)', 'resolve_share_link(text,text)', 'share_preview(text,text)'],      // the share edge function
     email_worker: ['email_claim_batch(integer)', 'email_mark_failed(bigint,integer,text)', 'email_mark_sent(bigint,integer,text)',
       'queue_owner_alert_emails()', 'queue_subscription_reminders()'],
