@@ -21,6 +21,8 @@ export interface SyncDb {
   deviceKey(deviceId: string): Promise<{ publicKey: string; revoked: boolean } | null>;
   leaseClaims(deviceId: string): Promise<Record<string, unknown>>;
   applyIntent(args: IntentArgs): Promise<Record<string, unknown>>;
+  /** Tells the Owner's audit trail that a known device sent a request that failed its signature check. Answers nothing; rate-limited in the database. */
+  noteBadSignature(deviceId: string, kind: string | null): Promise<void>;
 }
 
 export interface SyncDeps {
@@ -116,7 +118,12 @@ export async function handle(req: Request, deps: SyncDeps): Promise<Response> {
   if (!SIGNATURE.test(b.signature)) { logger.info('sync_refused', { route, device: who, why: 'signature_shape' }); return json(config, req, 401, NOT_SIGNED); }   // a malformed signature is a bad signature: same answer, no database call
   let known: { publicKey: string; revoked: boolean } | null;
   try { known = await db.deviceKey(deviceId); } catch (e) { logger.error('sync_db_failed', { route, device: who, step: 'key', error: safeError(e) }); return json(config, req, 502, { error: 'try_again' }); }
-  if (known === null || !(await verifySignature(known.publicKey, message, b.signature))) { logger.info('sync_refused', { route, device: who, why: 'signature' }); return json(config, req, 401, NOT_SIGNED); }
+  if (known === null || !(await verifySignature(known.publicKey, message, b.signature))) {
+    logger.info('sync_refused', { route, device: who, why: 'signature' });
+    // A registered device that fails its signature is a security event (12.6 INVALID_SIGNATURE). The phone's answer is the same 401 either way, and a failure to note it never changes that answer.
+    if (known !== null) { try { await db.noteBadSignature(deviceId, intent ? intent.kind : null); } catch (e) { logger.error('sync_db_failed', { route, device: who, step: 'note', error: safeError(e) }); } }
+    return json(config, req, 401, NOT_SIGNED);
+  }
 
   try {
     if (route === 'lease') {
@@ -137,6 +144,8 @@ export async function handle(req: Request, deps: SyncDeps): Promise<Response> {
   } catch (e) {
     const msg = e instanceof Error ? e.message : '';
     if (/DEVICE_UNKNOWN/.test(msg)) return json(config, req, 401, NOT_SIGNED);
+    // The action this one depends on has not reached the server yet. Nothing was recorded; the phone sends it again after the earlier one.
+    if (/^DEPENDENCY_PENDING/.test(msg)) { logger.info('sync_refused', { route, device: who, why: 'dependency_pending' }); return json(config, req, 409, { error: 'dependency_pending' }); }
     if (/^(IDEMPOTENCY_KEY_INVALID|NONCE_INVALID|KIND_INVALID|PAYLOAD_INVALID|CLIENT_TIME_REQUIRED)/.test(msg)) { logger.info('sync_refused', { route, device: who, why: 'invalid' }); return bad(); }
     logger.error('sync_db_failed', { route, device: who, step: 'apply', error: safeError(e) });
     return json(config, req, 502, { error: 'try_again' });
