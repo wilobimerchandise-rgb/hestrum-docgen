@@ -103,7 +103,9 @@ const invDoc = (over = {}) => JSON.stringify({ doc_type: 'invoice', customer_id:
 const ownerInvoice = async (unit) => (await owner('select save_draft(null, $1::jsonb) as r', [invDoc({ unit })]))[0].r.id;
 const staffInvoice = async (unit) => { const id = (await staff('select save_draft(null, $1::jsonb) as r', [invDoc({ unit })]))[0].r.id; await staff('select submit_document($1)', [id]); return id; };
 const unlock = (secAgo = 30) => iso(Date.now() - secAgo * 1000);
-const inv = (id, total = TOTAL, unlocked = unlock()) => ({ document_id: id, approved_total_kobo: total, unlocked_at: unlocked });
+// What the phone saw when the approver tapped Approve: the revision, the VAT state and rate (strings for numbers) and the total. Read here, as the phone would have downloaded them.
+const seen = async (id) => { const d = await doc(id); return { base_revision: String(d.revision), vat_enabled: d.vat_enabled, vat_rate_bp: '0' }; };
+const inv = async (id, total = TOTAL, unlocked = unlock()) => ({ document_id: id, ...(await seen(id).catch(() => ({ base_revision: '1', vat_enabled: false, vat_rate_bp: '0' }))), approved_total_kobo: total, unlocked_at: unlocked });
 const invCounts = async () => (await q(`select (select count(*) from documents where doc_type = 'invoice' and snapshot is not null)::int as issued,
   (select coalesce(sum(last_value), 0) from document_counters where doc_type = 'invoice')::int as c, (select count(*) from render_jobs)::int as jobs`))[0];
 
@@ -112,7 +114,7 @@ await t('V1 the Owner approves on a phone: the server recomputes, issues under t
   const id = await ownerInvoice();
   const b = await invCounts();
   const k = tok(); const n = tok();
-  const body = inv(id);                                                                                            // a retry resends the identical signed body
+  const body = await inv(id);                                                                                            // a retry resends the identical signed body
   const r = await sync(dev, 'invoice.issue', body, { k, n });
   assert.equal(r.status, 'applied', JSON.stringify(r)); assert.equal(r.code, null);
   assert.match(r.number, /^[A-Z]+-\d{4}-\d{4}$/);
@@ -128,29 +130,31 @@ await t('V1 the Owner approves on a phone: the server recomputes, issues under t
   assert.equal((await q("select coalesce(current_setting('request.jwt.claims', true), '') as c"))[0].c, '');
 });
 
-await t('V2 STALE_REVISION: a draft edited after approval is held, nothing is issued and no number is used; re-approving the new total works', async () => {
+await t('V2 STALE_REVISION (record changed) and TOTAL_CHANGED (claimed total differs): a draft edited after approval is held, nothing is issued and no number is used; re-approving the new total works', async () => {
   const dev = await register(OWNER, 'Owner stale phone');
   const id = await ownerInvoice();
+  const stale = await inv(id);                                                                                      // what the phone saw: revision r, N50,000.00
   await owner('select save_draft($1, $2::jsonb)', [id, invDoc({ unit: '7500000' })]);                               // edited to N75,000.00 after the phone approved N50,000.00
+  assert.ok(Number((await doc(id)).revision) > Number(stale.base_revision));
   const b = await invCounts();
-  const r = await sync(dev, 'invoice.issue', inv(id));
+  const r = await sync(dev, 'invoice.issue', stale);
   assert.deepEqual([r.status, r.code, r.number], ['attention', 'STALE_REVISION', null]);
   assert.equal((await doc(id)).status, 'draft');
   assert.deepEqual(await invCounts(), b);
-  const r2 = await sync(dev, 'invoice.issue', inv(id, '7500000'));
+  const r2 = await sync(dev, 'invoice.issue', await inv(id, '7500000'));
   assert.equal(r2.status, 'applied');
   assert.equal(String((await doc(id)).total_kobo), '7500000');
   // An already issued invoice: the same total returns the number, a different total is stale.
   const c = (await invCounts()).c;
-  const same = await sync(dev, 'invoice.issue', inv(id, '7500000'));
+  const same = await sync(dev, 'invoice.issue', await inv(id, '7500000'));
   assert.deepEqual([same.status, same.number], ['applied', r2.number]);
   assert.equal((await invCounts()).c, c);
-  const diff = await sync(dev, 'invoice.issue', inv(id, TOTAL));
-  assert.deepEqual([diff.status, diff.code], ['attention', 'STALE_REVISION']);
-  // Totals the phone claims for itself never matter: a lower claimed total than the draft is also stale, never trusted.
+  const diff = await sync(dev, 'invoice.issue', await inv(id, TOTAL));
+  assert.deepEqual([diff.status, diff.code], ['attention', 'TOTAL_CHANGED']);
+  // Totals the phone claims for itself never matter: a lower claimed total than the draft is refused, never trusted.
   const id3 = await ownerInvoice('9000000');
-  const low = await sync(dev, 'invoice.issue', inv(id3, '100'));
-  assert.deepEqual([low.status, low.code], ['attention', 'STALE_REVISION']);
+  const low = await sync(dev, 'invoice.issue', await inv(id3, '100'));
+  assert.deepEqual([low.status, low.code], ['attention', 'TOTAL_CHANGED']);
   assert.equal((await doc(id3)).status, 'draft');
 });
 
@@ -169,7 +173,7 @@ await t('V3 the unlock rule: no unlock, a future unlock, or an unlock more than 
     assert.deepEqual([r.status, r.code], ['attention', 'UNLOCK_REQUIRED'], label);
   }
   assert.equal((await doc(id)).status, 'draft');
-  const ok = await sync(dev, 'invoice.issue', { document_id: id, approved_total_kobo: TOTAL, unlocked_at: iso(at - 299e3) }, { at: iso(at) });
+  const ok = await sync(dev, 'invoice.issue', await inv(id, TOTAL, iso(at - 299e3)), { at: iso(at) });
   assert.equal(ok.status, 'applied');                                                                              // an hour later at sync, the unlock still counts: it was fresh when the action was signed
   // The unlock is only a stand-in for step-up on this intent: the online path still needs real MFA.
   const id2 = await ownerInvoice();
@@ -181,18 +185,18 @@ await t('V4 payload checks: approved total must be whole kobo digits; only invoi
   const dev = await register(OWNER, 'Owner payload phone');
   const id = await ownerInvoice();
   for (const bad of [undefined, '', '-5', '50.00', '5e6', ' 5000000', '1'.repeat(16), 5000000]) {
-    const p = { document_id: id, unlocked_at: unlock() }; if (bad !== undefined) p.approved_total_kobo = bad;
+    const p = { ...(await inv(id)) }; delete p.approved_total_kobo; if (bad !== undefined) p.approved_total_kobo = bad;
     const r = await sync(dev, 'invoice.issue', p);
     assert.deepEqual([r.status, r.code], ['attention', 'PAYLOAD_INVALID'], String(bad));
   }
-  const ghost = await sync(dev, 'invoice.issue', inv(GHOST));
+  const ghost = await sync(dev, 'invoice.issue', await inv(GHOST));
   assert.deepEqual([ghost.status, ghost.code, ghost.document_id], ['attention', 'DOCUMENT_NOT_FOUND', null]);
   const wb = await mkDraft();
-  const w = await sync(dev, 'invoice.issue', inv(wb));
+  const w = await sync(dev, 'invoice.issue', await inv(wb));
   assert.deepEqual([w.status, w.code], ['attention', 'KIND_MISMATCH']);
   assert.equal((await doc(wb)).status, 'pending_approval');
   const quote = (await owner('select save_draft(null, $1::jsonb) as r', [JSON.stringify({ doc_type: 'quotation', customer_id: K, valid_until: addDays(today, 10), lines: [{ description: 'Quote item', qty_milli: '1000', unit_kobo: TOTAL }] })]))[0].r.id;
-  const qr = await sync(dev, 'invoice.issue', inv(quote));
+  const qr = await sync(dev, 'invoice.issue', await inv(quote));
   assert.deepEqual([qr.status, qr.code], ['attention', 'KIND_MISMATCH']);
   assert.equal((await doc(quote)).status, 'draft');
   assert.equal((await q('select count(*)::int as n from documents where id = $1 and number is not null', [id]))[0].n, 0);
@@ -201,27 +205,27 @@ await t('V4 payload checks: approved total must be whole kobo digits; only invoi
 await t('V5 a delegated approver: capability, four-eyes and the kobo cap still apply at sync; the unlock stands in for MFA', async () => {
   const dev = await register(APPROVER, 'Approver phone');
   const small = await staffInvoice();                                                                              // N50,000.00, by Staff, under the N200,000.00 cap
-  const ok = await sync(dev, 'invoice.issue', inv(small));
+  const ok = await sync(dev, 'invoice.issue', await inv(small));
   assert.equal(ok.status, 'applied', JSON.stringify(ok));
   assert.equal((await doc(small)).issued_by, APPROVER);
   const big = await staffInvoice('30000000');                                                                      // N300,000.00, over the cap
-  const over = await sync(dev, 'invoice.issue', inv(big, '30000000'));
+  const over = await sync(dev, 'invoice.issue', await inv(big, '30000000'));
   assert.deepEqual([over.status, over.code], ['attention', 'OVER_CAP']);
   assert.equal((await doc(big)).status, 'pending_approval');
   const own = (await approver('select save_draft(null, $1::jsonb) as r', [invDoc()]))[0].r.id.toString();
-  const four = await sync(dev, 'invoice.issue', inv(own));
+  const four = await sync(dev, 'invoice.issue', await inv(own));
   assert.deepEqual([four.status, four.code], ['attention', 'FOUR_EYES']);
   assert.equal((await doc(own)).status, 'draft');
   // A person without the capability is rejected, not held.
   const sdev = await register(STAFF, 'Staff phone for invoices');
   const s2 = await staffInvoice();
-  const den = await sync(sdev, 'invoice.issue', inv(s2));
+  const den = await sync(sdev, 'invoice.issue', await inv(s2));
   assert.deepEqual([den.status, den.code], ['rejected', 'CAPABILITY_REVOKED']);
   assert.equal((await doc(s2)).status, 'pending_approval');
   // Revoke the approver's role at the desk: the old lease no longer helps.
   await owner('select assign_role($1, $2, $3)', [APPROVER, 'Kemi Adebayo', await roleId('Staff')]);
   const s3 = await staffInvoice();
-  const gone = await sync(dev, 'invoice.issue', inv(s3));
+  const gone = await sync(dev, 'invoice.issue', await inv(s3));
   assert.deepEqual([gone.status, gone.code], ['rejected', 'CAPABILITY_REVOKED']);
   await owner('select assign_role($1, $2, $3)', [APPROVER, 'Kemi Adebayo', approverRoleId]);
 });
@@ -231,27 +235,27 @@ await t('V6 revoked device, lapsed subscription and the clock rules apply to inv
   const id = await ownerInvoice();
   await setSub(new Date(Date.now() - 864e5).toISOString());
   const b = await invCounts();
-  const r = await sync(dev, 'invoice.issue', inv(id));
+  const r = await sync(dev, 'invoice.issue', await inv(id));
   assert.equal(r.status, 'attention'); assert.match(r.code, /^ACCESS_/);
   assert.deepEqual(await invCounts(), b);
   await setSub('2099-01-01T00:00:00Z');
-  const ahead = await sync(dev, 'invoice.issue', inv(id), { at: iso(Date.now() + 10 * 60e3) });
+  const ahead = await sync(dev, 'invoice.issue', await inv(id), { at: iso(Date.now() + 10 * 60e3) });
   assert.deepEqual([ahead.status, ahead.code], ['attention', 'CLOCK_AHEAD']);
-  const old = await sync(dev, 'invoice.issue', inv(id, TOTAL, iso(Date.now() - 20 * 864e5)), { at: iso(Date.now() - 20 * 864e5 + 30e3) });
+  const old = await sync(dev, 'invoice.issue', await inv(id, TOTAL, iso(Date.now() - 20 * 864e5)), { at: iso(Date.now() - 20 * 864e5 + 30e3) });
   assert.deepEqual([old.status, old.code], ['rejected', 'LEASE_EXPIRED']);
   const rev = await register(OWNER, 'Owner revoked phone');
   await owner('select revoke_device($1)', [rev]);
-  const rr = await sync(rev, 'invoice.issue', inv(id));
+  const rr = await sync(rev, 'invoice.issue', await inv(id));
   assert.deepEqual([rr.status, rr.code], ['rejected', 'DEVICE_REVOKED']);
   assert.equal((await doc(id)).status, 'draft');
-  assert.equal((await sync(dev, 'invoice.issue', inv(id))).status, 'applied');
+  assert.equal((await sync(dev, 'invoice.issue', await inv(id))).status, 'applied');
 });
 
 await t('V7 the ledger accepts invoice.issue and still refuses unknown kinds; an Owner-run list shows held invoices', async () => {
   const dev = await register(OWNER, 'Owner ledger phone');
   const id = await ownerInvoice();
-  const held = await sync(dev, 'invoice.issue', inv(id, '1'));
-  assert.equal(held.code, 'STALE_REVISION');
+  const held = await sync(dev, 'invoice.issue', await inv(id, '1'));
+  assert.equal(held.code, 'TOTAL_CHANGED');
   const rows = (await owner('select list_sync_attention(100) as l'))[0].l;
   assert.ok(rows.some((x) => x.id === held.intent_id && x.kind === 'invoice.issue' && x.document_id === id));
   await assert.rejects(() => sync(dev, 'quote.issue', { document_id: id }), /KIND_INVALID/);
