@@ -5,6 +5,7 @@
 //                 lease runs out). A revoked device or a deactivated user is answered with a SIGNED "revoked" message, so the app wipes itself only
 //                 on a message that really came from the server.
 //   POST /pull    "give me what changed since my cursor": the documents this person may see, a page at a time (migration 0025). Signed like a lease.
+//   POST /catalogue  the whole item catalogue and its version (migration 0026); the phone asks when a pull shows a newer `catalog_version`. Signed like a lease.
 //   POST /intent  one queued action (issue / deliver / cancel a waybill) signed by the device. The signature is checked here (Postgres cannot check
 //                 ECDSA); the database then re-checks everything it can know and records the outcome once, so a retry never makes a second number.
 //
@@ -22,6 +23,8 @@ export interface SyncDb {
   deviceKey(deviceId: string): Promise<{ publicKey: string; revoked: boolean } | null>;
   leaseClaims(deviceId: string): Promise<Record<string, unknown>>;
   applyIntent(args: IntentArgs): Promise<Record<string, unknown>>;
+  /** The active catalogue items this person may read, with the catalogue version. */
+  catalogue(deviceId: string): Promise<Record<string, unknown>>;
   /** One page of changes after `cursor` (null = from the start) for the device's user. */
   pull(deviceId: string, cursor: string | null): Promise<Record<string, unknown>>;
   /** Tells the Owner's audit trail that a known device sent a request that failed its signature check. Answers nothing; rate-limited in the database. */
@@ -51,6 +54,7 @@ const STATUSES = new Set(['applied', 'ignored', 'attention', 'rejected']);
 export const leaseMessage = (deviceId: string, signedAt: number): string => `hestrum-lease-v1\n${deviceId}\n${signedAt}`;
 /** The cursor is part of what is signed, so a request cannot be re-pointed at another position. An empty line stands for "from the start". */
 export const pullMessage = (deviceId: string, signedAt: number, cursor: string | null): string => `hestrum-pull-v1\n${deviceId}\n${signedAt}\n${cursor ?? ''}`;
+export const catalogueMessage = (deviceId: string, signedAt: number): string => `hestrum-catalogue-v1\n${deviceId}\n${signedAt}`;
 export const intentMessage = (a: { deviceId: string; idempotencyKey: string; nonce: string; kind: string; clientTime: string; payloadJson: string }): string =>
   `hestrum-intent-v1\n${a.deviceId}\n${a.idempotencyKey}\n${a.nonce}\n${a.kind}\n${a.clientTime}\n${a.payloadJson}`;
 
@@ -92,7 +96,7 @@ export async function handle(req: Request, deps: SyncDeps): Promise<Response> {
     }
     return new Response(null, { status: 204, headers: h });
   }
-  const route = /\/(lease|intent|pull)\/?$/.exec(new URL(req.url).pathname)?.[1];
+  const route = /\/(lease|intent|pull|catalogue)\/?$/.exec(new URL(req.url).pathname)?.[1];
   if (route === undefined) return json(config, req, 404, { error: 'not_found' });
   if (req.method !== 'POST') return json(config, req, 405, { error: 'method_not_allowed' }, { Allow: 'POST, OPTIONS' });
 
@@ -106,13 +110,13 @@ export async function handle(req: Request, deps: SyncDeps): Promise<Response> {
   let message: string;
   let intent: IntentArgs | null = null;
   let pullCursor: string | null = null;
-  if (route === 'lease' || route === 'pull') {
+  if (route === 'lease' || route === 'pull' || route === 'catalogue') {
     if (typeof b.signed_at !== 'number' || !Number.isSafeInteger(b.signed_at) || b.signed_at < 1) return bad();
     if (route === 'pull') {
       if (b.cursor !== null && (typeof b.cursor !== 'string' || !CURSOR.test(b.cursor))) return bad();
       pullCursor = b.cursor;
       message = pullMessage(deviceId, b.signed_at, pullCursor);
-    } else message = leaseMessage(deviceId, b.signed_at);
+    } else message = route === 'catalogue' ? catalogueMessage(deviceId, b.signed_at) : leaseMessage(deviceId, b.signed_at);
     // A request signed long ago (or in the future) cannot be replayed to fetch a fresh lease.
     if (Math.abs(Math.floor(deps.now() / 1000) - b.signed_at) > config.windowSeconds) { logger.info('sync_refused', { route, device: who, why: 'time' }); return json(config, req, 401, NOT_SIGNED); }
   } else {
@@ -147,11 +151,17 @@ export async function handle(req: Request, deps: SyncDeps): Promise<Response> {
       logger.info('sync_lease', { device: who, revoked });
       return json(config, req, 200, { lease: token });
     }
+    if (route === 'catalogue') {
+      const c = await db.catalogue(deviceId);
+      if (typeof c.version !== 'string' || !CURSOR.test(c.version) || !Array.isArray(c.items)) throw new Error('CATALOGUE_ANSWER_INVALID');
+      logger.info('sync_catalogue', { device: who, items: c.items.length });
+      return json(config, req, 200, { version: c.version, items: c.items });
+    }
     if (route === 'pull') {
       const p = await db.pull(deviceId, pullCursor);
-      if (typeof p.cursor !== 'string' || !CURSOR.test(p.cursor) || typeof p.has_more !== 'boolean' || !Array.isArray(p.items)) throw new Error('PULL_ANSWER_INVALID');
+      if (typeof p.cursor !== 'string' || !CURSOR.test(p.cursor) || typeof p.has_more !== 'boolean' || !Array.isArray(p.items) || typeof p.catalog_version !== 'string' || !CURSOR.test(p.catalog_version)) throw new Error('PULL_ANSWER_INVALID');
       logger.info('sync_pull', { device: who, items: p.items.length, more: p.has_more });
-      return json(config, req, 200, { cursor: p.cursor, has_more: p.has_more, items: p.items, settings: p.settings ?? null, server_time: p.server_time ?? null });
+      return json(config, req, 200, { cursor: p.cursor, has_more: p.has_more, items: p.items, catalog_version: p.catalog_version, settings: p.settings ?? null, server_time: p.server_time ?? null });
     }
     const r = await db.applyIntent(intent!);
     if (typeof r.status !== 'string' || !STATUSES.has(r.status)) throw new Error('INTENT_ANSWER_INVALID');
