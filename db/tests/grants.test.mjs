@@ -1,264 +1,274 @@
-// Who can run, read or change what, under the permissions hosted Supabase gives by default (migration 0020).
-// The database is set up the way Supabase sets it up: execute on every new function, and all rights on every new table and
-// sequence, are granted to anon and authenticated BEFORE the migrations run. A migration that forgets a revoke then fails here.
-// Expected lists are written out below; they are the intended surface, not read back from the code under test.
-import { PGlite } from '@electric-sql/pglite';
-import fs from 'node:fs';
-import assert from 'node:assert/strict';
+# Hestrum DocGen
 
-const OWNER = '00000000-0000-0000-0000-0000000000a1';
-const STAFF = '00000000-0000-0000-0000-0000000000a2';
-const NOBODY = '00000000-0000-0000-0000-000000000099';
-const db = new PGlite();
-let passed = 0;
+Quotations, invoices, receipts, credit notes and waybills for Hestrum Projects & Services Limited.
+Built step by step from the Hestrum DocGen Expert Prompt Playbook v6.0. This repository holds the tested database core and money engine so far.
+The staff screens and the other edge functions are not in this repository yet (see "Not built yet").
 
-const nowSec = () => Math.floor(Date.now() / 1000);
-const as = async (uid, role, fn) => {
-  const claims = { aal: 'aal2', amr: [{ method: 'totp', timestamp: nowSec() - 10 }] };
-  await db.exec(`select set_config('app.uid', '${uid}', false)`);
-  await db.exec(`select set_config('request.jwt.claims', '${JSON.stringify(claims)}', false)`);
-  await db.exec(`set role ${role}`);
-  try { return await fn(); } finally {
-    await db.exec('reset role');
-    await db.exec(`select set_config('app.uid', '', false)`);
-    await db.exec(`select set_config('request.jwt.claims', '', false)`);
-  }
-};
-const q = async (sql, params) => (await db.query(sql, params)).rows;
-const t = async (name, fn) => { await fn(); passed++; console.log('ok  -', name); };
-const owner = (sql, params) => as(OWNER, 'authenticated', () => q(sql, params));
-const staff = (sql, params) => as(STAFF, 'authenticated', () => q(sql, params));
-const anon = (sql, params) => as(NOBODY, 'anon', () => q(sql, params));
+## What is in the repository
 
-await db.exec(`
-  create schema auth;
-  create table auth.users(id uuid primary key);
-  create function auth.uid() returns uuid language sql stable as $$ select nullif(current_setting('app.uid', true), '')::uuid $$;
-  create role anon nologin; create role authenticated nologin; create role service_role nologin;
-  grant usage on schema auth to anon, authenticated;
-  grant execute on function auth.uid() to anon, authenticated;
-  -- What hosted Supabase does for everything created in the public schema:
-  alter default privileges in schema public grant execute on functions to anon, authenticated;
-  alter default privileges in schema public grant all on tables to anon, authenticated;
-  alter default privileges in schema public grant all on sequences to anon, authenticated;
-  insert into auth.users(id) values ('${OWNER}'), ('${STAFF}');
-`);
-const migrations = fs.readdirSync(new URL('../migrations/', import.meta.url)).sort();
-for (const f of migrations) await db.exec(fs.readFileSync(new URL(`../migrations/${f}`, import.meta.url), 'utf8'));
-await db.exec(`
-  insert into commercial_config(trial_days, grace_days, reminder_days, price_notice_days) values (14, 7, '{30,7,1}', 30);
-  insert into plan_prices(effective_from, annual_fee_kobo) values ('2000-01-01', 100000000);
-  insert into profiles(user_id, full_name, role, role_id) values ('${OWNER}', 'Ngozi Eze', 'owner', (select id from roles where is_owner));
-  insert into subscription(plan, current_period_end) values ('annual', '2099-01-01T00:00:00Z');
-`);
-await owner('select assign_role($1, $2, $3)', [STAFF, 'Chinedu Eze', (await q("select id from roles where name = 'Staff'"))[0].id]);
+| Path | What it is | Playbook |
+| --- | --- | --- |
+| `src/money.ts`, `src/money.test.ts` | Money engine: integer kobo, basis points, quantity in thousandths, one rounding rule. Golden vectors G1 to G7, a 5,000-case property test | Section 8 |
+| `src/email/worker.ts`, `src/email/db.ts`, `src/email/worker.test.ts` | The email sender: sends the queued outbox messages, records the result, retries on the database's ladder; plus the job that queues reminders and alert emails. Provider-independent (mail provider, Owner address lookup and database are passed in) | 9.4, 10.4 |
+| `src/render/worker.ts`, `src/render/db.ts`, `src/render/worker.test.ts` | The PDF worker: claims render and preview jobs, has the PDF drawn, checks the result, stores it, and records it through the database. The PDF engine and the file storage are passed in | 7.3, 7.4, 10.5 |
+| `src/render/template.ts`, `src/render/words.ts`, `src/render/template.test.ts` | The document template: turns an issued snapshot or a draft preview payload into the A4 page (HTML) and the page footer for the PDF engine; amount in words | 7.6, 7.9, 11.5, 11.5a |
+| `src/render/engine.ts`, `src/render/engine.test.ts` | The PDF engine: prints the template's page in a locked-down headless Chromium with Inter embedded, and reads the finished PDF back for its page count and text | 7.3, 7.4 |
+| `src/render/storage.ts`, `src/render/main.ts`, `src/render/main.test.ts` | The program that runs the render worker once and exits: settings from environment variables, connection as `render_worker`, the PDF engine, and file storage on Supabase Storage | 7.3, 7.4, 10.5 |
+| `db/migrations/0000_profiles.sql` | Staff profiles, exactly one active Owner | 10.1 |
+| `db/migrations/0001_subscription.sql` | Annual-only subscription, access mode derived from dates, hidden Developer functions, maintenance log | 9, Appendix B |
+| `db/migrations/0002_roles_audit.sql` | Capability catalogue, roles, caps, four-eyes, fresh MFA, audit log | 10.1 |
+| `db/migrations/0003_money.sql` | The money engine again, in SQL, checked against the same vectors | 8 |
+| `db/migrations/0004_documents_issue.sql` | Business settings, customers, documents, frozen snapshots, numbering, issue | 7 |
+| `db/migrations/0005_drafts_customers.sql` | Draft save and submit, customer create and search | 7.2 |
+| `db/migrations/0006_payments_receipts.sql` | Payments, WHT, allocation, receipts, reversals, adjustments | 7.6 |
+| `db/migrations/0007_credit_notes.sql` | Credit notes | 7.7 |
+| `db/migrations/0008_waybills.sql` | Waybills: drafts, issue, delivery, cancel, dispatch quantities | 7.9 |
+| `db/migrations/0009_settings.sql` | Branding, VAT, prefixes, short-pay cap, 24-hour delayed bank-detail change | 9.x |
+| `db/migrations/0010_export.sql` | CSV exports (fresh MFA) and the PDF ZIP job | 9.9 |
+| `db/migrations/0011_sharing.sql` | Share links (token stored as a hash), preview, views, throttling | 7.8 |
+| `db/migrations/0012_render_worker.sql` | Render queue for the PDF worker: lease, retry, mismatch alerts, re-render | 7.4 |
+| `db/migrations/0013_sync.sql` | Offline devices, signed-intent ledger, waybill intents, Needs attention | 10.6, 12.6 |
+| `db/migrations/0014_sync_invoice.sql` | Offline invoice approval with the approved-total check | 10.6 |
+| `db/migrations/0015_draft_preview.sql` | Draft PDF preview with a DRAFT watermark and a 10-minute life | 7.4 |
+| `db/migrations/0016_waybill_list.sql` | Waybill list and search | 7.9 |
+| `db/migrations/0017_notifications.sql` | Email outbox, subscription reminders (30, 7, 1 days), owner alert emails and inbox, in-app banner | 9.4, 10.4 |
+| `db/migrations/0018_document_list.sql` | List and search of quotations, invoices, receipts and credit notes, with derived balance, payment state and overdue | 7 (document screens) |
+| `db/migrations/0019_reports.sql` | Owner dashboard numbers, receivables ageing with top customers, collections (capability reports.view) | roles table, Owner dashboard and Reports screens |
+| `db/migrations/0020_grants_hardening.sql` | Closes permissions Supabase leaves open by default (anonymous access to subscription helpers, the fee, a view, sequences) and closes the defaults for new objects | 9 (security) |
+| `db/migrations/0021_share_server_only.sql` | Closes the three customer share-link functions to visitors and signed-in people; only the server side (the service role, used by the share edge function) can call them, so a caller can no longer invent client keys to get around the rate limit | 7.5, 10.5 |
+| `db/migrations/0022_document_pdf_path.sql` | `document_pdf_path(document)`: the file path, number and status of an issued document's PDF, for the staff PDF link function. Only an active person who could open that document gets it; works in every subscription state; changes nothing. |
+| `db/migrations/0023_sync_device_key.sql` | `sync_device_key(device)`: a device's registered public key and whether it is revoked, for the sync edge function's signature check. Callable by `sync_service` only; changes nothing (not even last_seen_at). |
+| `db/migrations/0026_catalogue.sql` | The item catalogue (`catalog_items`, playbook 12.2): name, unit, default price in whole kobo (string on the wire), archive flag; unique active names, at most 2000 active items. Written only by the Owner (`settings.manage`, no new capability: the playbook's catalogue stays at 20), audited, unknown keys refused, control characters refused in names and units. Anyone who can draft reads it; only the Owner sees archived items. A catalogue version goes up on every change; `sync_pull` returns it as `catalog_version` and `sync_catalogue` (signed `/catalogue` route) returns the active list. `save_draft` takes an optional `base_revision` and refuses an older one with `STALE_REVISION` (playbook 12.6 "Conflicts"), and returns the new `revision`. | 12.2, 12.6 |
+| `db/migrations/0027_customer_import.sql` | Customer CSV import with preview and reversal by batch (`import_batches`, `customers.import_batch_id`, playbook 12.2 "imports" and T-20). `preview_customer_import` writes nothing and returns a verdict per row (ok, duplicate by NORMALISED phone against saved customers, duplicate inside the file, invalid with reason codes) plus a hash of the verdicts; `commit_customer_import` re-checks every row, refuses unless the hash is the one previewed (`IMPORT_CHANGED`), writes only the ok rows as one audited batch; `reverse_customer_import` deletes the whole batch or nothing (`REVERSAL_BLOCKED` when a customer is already used by a document or payment) and is recorded. Owner only (`settings.manage`, no new capability); commit and reverse need fresh MFA; at most 1000 rows and 2 MB. Hostile names (`=`, `+`, `-`, `@`, tab, quotes, Unicode) are stored as plain data; the export (0010) neutralises them on the way out. | 12.2, T-20 |
+| `db/migrations/0025_sync_pull.sql` | `sync_pull`: what the phone downloads. A change feed (`doc_changes`, one row per document with an ever-growing `seq`, kept by triggers on documents, document lines, waybills and waybill lines); the cursor is that `seq` as a string; changes are served 5 seconds after they are made and the feed stops at the first unsettled one; each person gets exactly the documents the `documents` row-level security shows them. `sync_service` only. | 12.3, 12.6 |
+| `db/migrations/0024_sync_contract.sql` | The 12.6 server contract: a `revision` number on every document; invoice approvals carry what the approver saw (base revision, VAT state, VAT rate, total) and are checked in the playbook's order after the authority checks (STALE_REVISION, then RATE_CHANGED, then TOTAL_CHANGED; the issue is rolled back so no number is used); `depends_on` between queued actions (DEPENDENCY_PENDING, DEPENDENCY_REJECTED); `sync_note_bad_signature` for INVALID_SIGNATURE security notes. Callable by `sync_service` only. | 10.6, 12.6 |
+| `supabase/functions/sync/crypto.ts`, `handler.ts`, `deps.ts`, `index.ts`, `sync.test.ts`, `scripts/make-lease-key.mjs` | The device sync function: signed lease requests and signed queued actions from the phone app (section 10.6, 12.6) | 10.6, 12.6 |
+| `web/sync/codec.js`, `messages.js`, `device-key.js`, `idb-store.js`, `lease.js`, `client.js`, `sync-client.test.ts`, `idb-store.test.ts` | The phone side of device sync: the non-extractable signing key and where it is kept, the signed texts, the offline lease check and the read-only / wipe rules, and the client that talks to the sync function | 10.6, 12.6 |
+| `web/import/customer-csv.js`, `customer-csv.test.ts` | The browser's CSV reader for the customer import screen (pure text in, rows out; the server judges every row again). Reads RFC 4180 (quotes, doubled quotes, line breaks inside quotes, CRLF/LF/CR, a leading BOM), maps the header (name or customer name, billing_address or address, contact_person or contact, phone, email, notes; `created_at` and other columns are ignored and reported), refuses a whole file whose shape is wrong (missing name or address column, a field twice, a row wider than the header, an unterminated quote, over 1000 rows or 2,000,000 characters), and takes off the ONE apostrophe the export adds before `=`, `+`, `@`, `-`, tab or CR so an exported file reads back. No screen is built yet. | 12.2, T-20 |
+| `db/tests/*.test.mjs` | One SQL test file per migration area; they run every migration in an in-memory Postgres (PGlite). `bootstrap.test.mjs` runs the bootstrap block from this README | Appendix B |
+| `.github/workflows/ci.yml` | Runs `npm test` on every push and pull request | |
 
-// One row per function in the public schema, with who may run it. Trigger functions cannot be called directly and are set aside.
-const fnRows = async () => q(`
-  select p.oid::regprocedure::text as fn, p.proname as name, p.prosecdef as definer, p.proargnames as args,
-         has_function_privilege('anon', p.oid, 'execute') as anon, has_function_privilege('authenticated', p.oid, 'execute') as auth,
-         has_function_privilege('render_worker', p.oid, 'execute') as render_worker, has_function_privilege('sync_service', p.oid, 'execute') as sync_service, has_function_privilege('service_role', p.oid, 'execute') as service_role,
-         has_function_privilege('email_worker', p.oid, 'execute') as email_worker
-  from pg_proc p join pg_namespace n on n.oid = p.pronamespace
-  where n.nspname = 'public' and p.prorettype <> 'trigger'::regtype and p.prokind = 'f'
-  order by 1`);
-const names = (rows, key) => rows.filter((r) => r[key]).map((r) => r.fn);
+Test files: `subscription`, `roles`, `money_sql`, `issue`, `drafts`, `payments`, `credit_notes`, `waybills`, `settings`, `export`, `sharing`, `render`, `sync`, `sync_invoice`, `sync_contract`, `sync_pull`, `catalogue`, `customer_import`, `preview`, `pdf_path`, `sync_key`, `waybill_list`, `notifications`, `document_list`, `reports`, `grants`, `bootstrap`.
 
-await t('G1 anonymous visitors can run no function at all: every public entry point goes through the server side', async () => {
-  const rows = await fnRows();
-  assert.ok(rows.length > 100, 'the audit should see every function');
-  assert.deepEqual(names(rows, 'anon'), []);
-});
+## Requirements
 
-await t('G2 signed-in people can run exactly these 90 functions: Owner and Staff actions, reads, Developer-only functions that check for a platform admin, and pure helpers', async () => {
-  // Reviewed by hand. Anything not listed (write_audit, role_snapshot, require_fresh_mfa, every worker and _core function) must stay closed.
-  // When a migration adds a function that people should be able to call, add it here on purpose; a surprise entry means a forgotten revoke.
-  const allowed = [
-    "adjust_short_pay(uuid,text)",
-    "app_access(timestamp with time zone)",
-    "approve_and_issue(uuid)",
-    "assign_role(uuid,text,uuid)",
-    "can_issue(bigint)",
-    "cancel_at_period_end(text,text)",
-    "cancel_bank_change(uuid)",
-    "cancel_waybill(uuid,text)",
-    "capability_cap_kobo(text)",
-    "collections_summary(date,date)",
-    "compute_totals(jsonb,text,bigint,boolean,bigint)",
-    "confirm_payment(uuid,jsonb,text)",
-    "create_customer(text,text,text,text,text,text)",
-    "create_share_link(uuid,timestamp with time zone)",
-    "csv_join(text,text[])",
-    "csv_text(text)",
-    "csv_ts(timestamp with time zone)",
-    "dashboard_summary()",
-    "deactivate_user(uuid)",
-    "document_pdf_path(uuid)",
-    "document_pdf_status(uuid)",
-    "duplicate_waybill(uuid)",
-    "export_csv(text)",
-    "fresh_mfa(integer)",
-    "get_settings()",
-    "has_capability(text)",
-    "invoice_payment_status(uuid)",
-    "is_full_access()",
-    "is_owner()",
-    "issue_credit_note(text,uuid,jsonb,text)",
-    "issue_waybill(uuid)",
-    "list_catalog_items(boolean)",
-    "list_devices()",
-    "list_documents(text,text,text,uuid,date,date,text,boolean,integer,integer)",
-    "list_exports(integer)",
-    "list_owner_alerts(boolean,integer)",
-    "list_share_links(uuid)",
-    "list_sync_attention(integer)",
-    "list_waybills(text,text,date,date,uuid,boolean,integer,integer)",
-    "log_maintenance(text,text,text,jsonb,jsonb)",
-    "mark_alert_read(bigint)",
-    "mark_all_alerts_read()",
-    "mark_waybill_delivered(uuid,text,text,timestamp with time zone)",
-    "money_half_up(numeric,numeric)",
-    "money_max_doc_kobo()",
-    "money_max_lines()",
-    "money_max_qty_milli()",
-    "money_parse(text)",
-    "pause_access(text,text,text)",
-    "preview_status(bigint)",
-    "preview_storage_path(bigint)",
-    "receivables_ageing(integer)",
-    "record_payment(text,uuid,text,text,date,text,text)",
-    "record_wht_credit_note(uuid,text,date)",
-    "register_device(text,text)",
-    "renew_subscription(text,bigint,text,text)",
-    "request_bank_change(text,text,text)",
-    "request_pdf_export()",
-    "request_preview(uuid)",
-    "request_rerender(uuid)",
-    "require_capability(text,bigint,uuid)",
-    "require_full_access()",
-    "require_platform_admin(text,text)",
-    "resolve_sync_intent(uuid,text)",
-    "return_document(uuid,text)",
-    "return_waybill(uuid,text)",
-    "reverse_payment(uuid,text)",
-    "revoke_device(uuid)",
-    "revoke_share_link(uuid)",
-    "save_branding(jsonb)",
-    "save_catalog_item(uuid,jsonb)",
-    "save_draft(uuid,jsonb)",
-    "save_prefixes(jsonb)",
-    "save_role(uuid,text,jsonb)",
-    "save_waybill_draft(uuid,jsonb)",
-    "search_customers(text,integer,integer)",
-    "set_annual_price(timestamp with time zone,bigint,text,text)",
-    "set_catalog_item_archived(uuid,boolean)",
-    "set_receipt_stamp_always_paid(boolean)",
-    "set_short_pay_cap(bigint)",
-    "set_vat(boolean,integer)",
-    "start_subscription(integer,text,text)",
-    "submit_document(uuid)",
-    "submit_waybill(uuid)",
-    "subscription_banner()",
-    "unpause_access(text,text)",
-    "update_customer(uuid,text,text,text,text,text,text)",
-    "verify_maintenance_chain()",
-    "void_document(uuid,text)",
-    "waybill_dispatch_status(uuid,uuid)"
-  ];
-  const rows = await fnRows();
-  const open = names(rows, 'auth');
-  assert.deepEqual(open.filter((x) => !allowed.includes(x)), [], 'open to signed-in people but not on the list');
-  assert.deepEqual(allowed.filter((x) => !open.includes(x)), [], 'on the list but not open');
-  assert.equal(open.length, 90);
-  for (const closed of ['write_audit', 'role_snapshot', 'require_fresh_mfa']) {
-    assert.ok(rows.some((r) => r.name === closed), `${closed} should exist`);
-    assert.ok(!rows.some((r) => r.name === closed && (r.auth || r.anon)), `${closed} is open`);
-  }
-});
+Node.js 22.18 or newer (the tests run TypeScript directly). PostgreSQL 15 or newer for the migrations (Supabase).
+The PDF engine tests print real PDFs and need the Chromium browser that Playwright uses. Install it once after `npm install`:
 
-await t('G3 each service role can run exactly its own functions, and none of them is open to signed-in people or visitors', async () => {
-  const rows = await fnRows();
-  const expected = {
-    render_worker: ['preview_claim_job()', 'preview_complete(bigint,integer,text,integer)', 'preview_fail(bigint,integer,text)', 'preview_sweep()',
-      'render_check_stuck()', 'render_claim_job()', 'render_complete(bigint,integer,text,text,integer,text,text)', 'render_fail(bigint,integer,text)'],
-    sync_service: ['sync_apply_intent(uuid,text,text,text,jsonb,timestamp with time zone)', 'sync_device_key(uuid)', 'sync_lease_claims(uuid)', 'sync_note_bad_signature(uuid,text)', 'sync_pull(uuid,text)', 'sync_catalogue(uuid)'],
-    service_role: ['record_share_view(text,text)', 'resolve_share_link(text,text)', 'share_preview(text,text)'],      // the share edge function
-    email_worker: ['email_claim_batch(integer)', 'email_mark_failed(bigint,integer,text)', 'email_mark_sent(bigint,integer,text)',
-      'queue_owner_alert_emails()', 'queue_subscription_reminders()'],
-  };
-  for (const [role, list] of Object.entries(expected)) {
-    assert.deepEqual(names(rows, role).sort(), [...list].sort(), `${role} surface`);
-    for (const r of rows.filter((x) => x[role])) {
-      assert.equal(r.anon, false, `${r.fn} (${role}) is open to anon`);
-      assert.equal(r.auth, false, `${r.fn} (${role}) is open to signed-in people`);
-    }
-  }
-});
+```
+npx playwright install chromium
+```
 
-await t('G4 internal functions (named _core, or taking a caller-supplied clock p_now) are closed to visitors and signed-in people', async () => {
-  const rows = await fnRows();
-  const internal = rows.filter((r) => /_core$/.test(r.name) || (r.args ?? []).includes('p_now'));
-  assert.ok(internal.length >= 10, 'expected many internal functions');
-  // app_access(p_now) is the one deliberate exception: the app reads the access mode to show its banner.
-  const open = internal.filter((r) => (r.anon || r.auth) && r.name !== 'app_access').map((r) => r.fn);
-  assert.deepEqual(open, []);
-  assert.equal(rows.find((r) => r.name === 'app_access').anon, false);
-  assert.equal(rows.find((r) => r.name === 'app_access').auth, true);
-});
+## Run the tests
 
-await t('G5 tables and views: visitors have no rights; signed-in people may only select; every table has row-level security', async () => {
-  const privs = ['select', 'insert', 'update', 'delete', 'truncate', 'references', 'trigger'];
-  const rows = await q(`select c.oid, c.relname, c.relkind, c.relrowsecurity as rls from pg_class c join pg_namespace n on n.oid = c.relnamespace
-                        where n.nspname = 'public' and c.relkind in ('r', 'p', 'v', 'm', 'f') order by 1`);
-  assert.ok(rows.length >= 35);
-  for (const r of rows) {
-    for (const p of privs) {
-      assert.equal((await q('select has_table_privilege($1, $2::oid, $3) as ok', ['anon', r.oid, p]))[0].ok, false, `anon has ${p} on ${r.relname}`);
-      if (p !== 'select') assert.equal((await q('select has_table_privilege($1, $2::oid, $3) as ok', ['authenticated', r.oid, p]))[0].ok, false, `authenticated has ${p} on ${r.relname}`);
-    }
-    if (r.relkind === 'r' || r.relkind === 'p') assert.equal(r.rls, true, `${r.relname} has no row-level security`);
-  }
-});
+```
+npm install
+npm test
+```
 
-await t('G6 sequences: neither visitors nor signed-in people have any right on them', async () => {
-  const rows = await q(`select c.oid, c.relname from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname = 'public' and c.relkind = 'S'`);
-  assert.ok(rows.length >= 8);
-  for (const r of rows) for (const role of ['anon', 'authenticated']) for (const p of ['usage', 'select', 'update']) {
-    assert.equal((await q('select has_sequence_privilege($1, $2::oid, $3) as ok', [role, r.oid, p]))[0].ok, false, `${role} has ${p} on ${r.relname}`);
-  }
-});
+`npm test` runs the type check, the money tests, the email sender tests, the render worker and template tests, the PDF engine and render program tests (real browser), then the SQL tests. It must exit with code 0.
+Single parts: `npm run typecheck`, `npm run test:money`, `npm run test:email`, `npm run test:render`, `npm run test:engine`, `npm run test:sql`. One file: `node db/tests/sync.test.mjs`.
 
-await t('G7 canary: a function, table and sequence added after the last migration start with no access for anon or authenticated', async () => {
-  await db.exec(`create function zz_canary_fn() returns int language sql as $$ select 1 $$;
-                 create table zz_canary_tbl(id int);
-                 create sequence zz_canary_seq;`);
-  for (const role of ['anon', 'authenticated']) {
-    assert.equal((await q('select has_function_privilege($1, $2::regprocedure, $3) as ok', [role, 'zz_canary_fn()', 'execute']))[0].ok, false);
-    for (const p of ['select', 'insert', 'update', 'delete']) assert.equal((await q('select has_table_privilege($1, $2, $3) as ok', [role, 'zz_canary_tbl', p]))[0].ok, false);
-    assert.equal((await q('select has_sequence_privilege($1, $2, $3) as ok', [role, 'zz_canary_seq', 'usage']))[0].ok, false);
-  }
-  await db.exec('drop function zz_canary_fn(); drop table zz_canary_tbl; drop sequence zz_canary_seq;');
-});
+## Apply the migrations
 
-await t('G8 in practice: the subscription helpers, the fee and the maintenance view behave as intended for each kind of caller', async () => {
-  await assert.rejects(() => anon('select * from app_access()'), /permission denied/);
-  await assert.rejects(() => anon('select is_full_access()'), /permission denied/);
-  await assert.rejects(() => anon('select require_full_access()'), /permission denied/);
-  await assert.rejects(() => anon('select current_annual_fee_kobo()'), /permission denied/);
-  await assert.rejects(() => staff('select current_annual_fee_kobo()'), /permission denied/);
-  await assert.rejects(() => owner('select current_annual_fee_kobo()'), /permission denied/);
-  assert.equal((await staff('select mode from app_access()'))[0].mode, 'full');                 // the banner still works for signed-in people
-  assert.equal((await owner('select is_full_access() as ok'))[0].ok, true);
-  // The maintenance view: the Owner may read it and nothing else; nobody may write to it; visitors cannot even read it.
-  assert.ok(Array.isArray(await owner('select * from maintenance_summary')));
-  await assert.rejects(() => owner("update maintenance_summary set reason = 'edited'"), /permission denied/);
-  await assert.rejects(() => owner('delete from maintenance_summary'), /permission denied/);
-  await assert.rejects(() => owner("insert into maintenance_summary(action, reason, ticket) values ('a', 'b', 'c')"), /permission denied/);
-  await assert.rejects(() => staff('delete from maintenance_summary'), /permission denied/);
-  await assert.rejects(() => anon('select * from maintenance_summary'), /permission denied/);
-  // The share-link entry points are closed to visitors: the client key is worked out by the server, never supplied by a caller.
-  await assert.rejects(() => anon("select share_preview('not-a-real-token', 'client-1')"), /permission denied/);
-  await assert.rejects(() => owner("select resolve_share_link('not-a-real-token', 'client-1')"), /permission denied/);
-});
+Run every file in `db/migrations/` in name order, once, on an empty Supabase project: `0000` to `0027`. Run them as the `postgres` role (the SQL Editor does): migration `0020` sets default privileges for objects that role creates later.
+Never edit a migration that has been applied; add a new numbered file instead.
+The migrations were tested on PGlite only, not yet on a hosted Supabase project. Apply them to a new project first and run the bootstrap below.
 
-console.log(`\n${passed} grants tests passed`);
+## Go-live bootstrap (done once, by the Developer, in the Supabase SQL editor)
+
+Use the values frozen in the Phase 0 decision log (C2, C4 to C8). The numbers below are the draft values from Playbook section 1.
+Replace `OWNER-USER-ID` with the Owner's id from Authentication > Users after the Owner has been invited,
+and `DEVELOPER-USER-ID` with the Developer's id.
+This block is run by `db/tests/bootstrap.test.mjs` on every `npm test`, so it cannot drift from the migrations.
+
+```sql
+-- 1. Frozen commercial configuration (draft values: trial 14 days, grace 7 days, reminders 30/7/1, price notice 30 days)
+insert into commercial_config (trial_days, grace_days, reminder_days, price_notice_days)
+values (14, 7, '{30,7,1}', 30);
+
+-- 2. Annual fee in kobo (C2 x 100). Draft value: 1,000,000 naira
+insert into plan_prices (effective_from, annual_fee_kobo) values ('2000-01-01', 100000000);
+
+-- 3. The Owner profile (exactly one)
+insert into profiles (user_id, full_name, role, role_id)
+values ('OWNER-USER-ID', 'Owner full name', 'owner', (select id from roles where is_owner));
+
+-- 4. Business settings (one row; nothing can be issued without it). The Owner then sets the address and contacts (Settings > Business) and the bank details (Settings > Bank; the first entry takes effect at once, later changes wait 24 hours). Nothing can be issued until bank details exist.
+insert into business_settings (business_name, address)
+values ('Hestrum Projects & Services Limited', 'Address to be set in Settings');
+
+-- 5. Start the subscription with the free trial (C4 = none). For included access, use an annual row instead (see 0001).
+insert into subscription (plan, trial_ends_at) values ('trial', now() + interval '14 days');
+
+-- 6. Register the Developer account as a platform admin (never a profile)
+insert into platform_admins (user_id) values ('DEVELOPER-USER-ID');
+```
+
+Afterwards the Owner signs in, sets a cap for the Cashier and Deputy approver roles (they have no authority until a cap is set),
+and assigns staff roles in Settings > Team.
+
+## Service roles (not covered by the tests on a hosted project)
+
+`0012` creates the role `render_worker`, `0013` creates `sync_service` and `0017` creates `email_worker`. All three are created with no login. Each can run only the functions named in its migration.
+To use them, the Developer gives each a login and a long random password in the Supabase SQL editor, and keeps the passwords in the edge function secrets,
+never in the repository: `alter role render_worker with login password '...';`, `alter role sync_service with login password '...';` and `alter role email_worker with login password '...';`.
+Whether the hosted pooler accepts these custom roles has not been tested here.
+
+## The email sender
+
+`src/email/worker.ts` exports `tick(deps)`, the whole job in one call. Run it every 5 minutes: it queues due subscription reminders and owner-alert emails (the database deduplicates, so running often is safe), then sends the queue in rounds of 10 messages.
+It connects as the `email_worker` role only (never the service key) and can call only the five outbox functions.
+
+- A message is marked sent only after the provider accepted it, and is never marked failed once it was accepted. Every send carries the fixed idempotency key `email-outbox-<id>`; a provider that honours that key will not deliver a message twice even if the program crashes between sending and recording.
+- Each send times out after 20 seconds, so a full batch finishes inside the database's 5 minute lease.
+- The Owner address is checked before use (one plain address; no line breaks, lists or display names), and subjects lose line breaks, so a header can never be injected.
+- Logs contain ids and outcomes only, never an address, a subject or a body.
+- `tick` returns `ok: false` when a message was sent but could not be recorded, or when queueing failed, and throws when the database cannot be reached, so the scheduler sees the run fail.
+
+The program is passed three things: the database (`pgStore(client)` over a connection as `email_worker`), the Owner address lookup (`staticDirectory(address)` is provided), and the mail provider (`Mailer`: one `send` function). The mail provider and the entry point that wires these together are not written yet because the playbook does not name a provider.
+
+## The render worker
+
+`src/render/worker.ts` exports `run(deps)`, the whole job in one call. Run it every minute or so. It connects as the `render_worker` role only (never the service key) and can call only the eight render and preview functions.
+Order of work: issued-document PDFs first, then draft previews (at most 20 jobs per run), then the stuck-job check, then the removal of expired preview files.
+
+- A PDF is checked before it is stored: it must start with `%PDF-`, be at most 15 MiB, have 1 to 200 pages, and come with its extracted text. The path is `pdf/<document>/<job>-<attempt>.pdf`, so a retry never overwrites an earlier file (storage must refuse to overwrite).
+- A job is drawn only within its database lease (5 minutes, timed from when the claim arrived on this machine). Drawing times out after 90 seconds or when the lease is nearly gone.
+- If the database refuses the result (job taken over, stale snapshot), the stored file is removed again (3 tries), and the job is failed with the reason, except when the lease was lost, which is left to the new owner of the job.
+- The first PDF of a document becomes the document's PDF. Later renders are verified by page count and extracted text, never byte for byte, and a mismatch raises an alert in the database.
+- The sweep can only ever remove files named `preview/<document>/<job>.pdf`; any other path in the database answer is refused, so an issued PDF can never be deleted by it.
+- Logs contain ids and outcomes only, never names, amounts or snapshot content.
+- `run` returns `ok: false` when a result could not be recorded or a check or sweep failed, and throws when the database cannot be reached.
+
+The program is passed: the database (`pgStore(client)` over a connection as `render_worker`), the PDF engine (`Engine.draw`: snapshot in, PDF bytes, page count and text out) and the file storage (`Storage.put`, `Storage.remove`).
+The playbook leaves the PDF engine and the host open ("worker decision" in section 12), so neither is written yet.
+
+## The document template
+
+`renderPage({ kind, documentType, data }, theme)` in `src/render/template.ts` returns `{ html, footer }` for the PDF engine to print. It draws the invoice, quotation, receipt, credit note and waybill from the snapshot exactly as the database froze it (`kind: 'issued'`), or an invoice or quotation from a draft preview payload (`kind: 'preview'`, with the DRAFT watermark and no number).
+
+- Every text from the snapshot is escaped, and the page carries a policy that allows no scripts, no network and no frames.
+- Item tables and totals are fully bordered grids: collapsed borders, a repeating header, rows that never split, a thick totals grid kept together. Text is never smaller than 9 pt (8 pt only in the footer).
+- Money is only formatted, never calculated: whole-kobo digit strings in, text out. A value that is not digits, a missing field or a wrong type throws `TEMPLATE_DATA_INVALID`, so the job fails visibly.
+- Nothing depends on the clock, so the same snapshot always gives the same text (a re-render is checked by its text).
+- The waybill carries no money anywhere. Its quantities are grouped by unit.
+- The footer carries "Prepared by", the issue date, a thank-you line, the optional credit line and "Page X of Y" (the engine fills the page numbers).
+- The brand colours (`#RRGGBB`) and the credit line text are passed in as `theme`; the playbook gives neither a value.
+
+Known gaps: the footer shows the issue date but not the issue time, because the snapshot stores only the date; the discount row shows the amount but not its percentage, because the snapshot stores only the amount.
+
+## The PDF engine
+
+`createPdfEngine({ theme })` in `src/render/engine.ts` gives the render worker its `Engine`: `draw(input, signal)` returns the PDF bytes, the page count and the text of what was really printed (read back from the PDF itself with pdf.js). Call `close()` when the program ends.
+
+- The template builds the page; bad data is refused before any browser starts.
+- Each document is printed in its own fresh browser context, with JavaScript off and every network request refused. A page that tries to load anything fails the job with `NETWORK_BLOCKED` (the page also carries a policy that forbids it).
+- The Chromium sandbox is on. Switch it off only inside a container that cannot run it: `createPdfEngine({ theme, chromiumSandbox: false })`. The tests do the same when the environment variable `ENGINE_TEST_NO_SANDBOX=1` is set.
+- Inter (regular and bold, Latin and Latin Extended, which holds the naira sign) is embedded from the `@fontsource/inter` package, so a PDF looks the same on every machine.
+- Page size is A4 with the footer in the bottom margin: "Prepared by", issue date, thank-you line, optional credit line, and "Page X of Y".
+- A drawing that is aborted (the job's time or lease ran out) stops at once and the browser is ready for the next one. If the browser dies, the next draw starts a new one.
+
+The theme (`brand`, `brandLight` as `#RRGGBB`, and `creditText`) is passed in because the playbook gives no values for them.
+
+## Running the render worker
+
+`node src/render/main.ts` runs the worker once and exits. Start it from any scheduler about every minute (a cron job, a platform scheduler). Each run is safe to overlap with another: the database hands every job to one worker only.
+It needs the Chromium browser (`npx playwright install chromium`) and these environment variables. Keep their values in the host's secret store, never in the repository:
+
+| Variable | Meaning |
+|---|---|
+| `RENDER_DATABASE_URL` | `postgres://` address, logged in as the `render_worker` role (see "Service roles"). The program refuses to run as any other role |
+| `SUPABASE_URL` | The project address, `https://<project>.supabase.co` |
+| `STORAGE_TOKEN` | The token used to write PDFs to the bucket |
+| `STORAGE_BUCKET` | The name of the private bucket (it must already exist) |
+| `BRAND_COLOUR`, `BRAND_LIGHT_COLOUR` | `#RRGGBB`: the table header fill and the Total row fill |
+| `CREDIT_TEXT` | Optional. For example `Prepared with Hestrum DocGen`. Leave unset while the credit is off |
+| `RENDER_CHROMIUM_SANDBOX` | Optional. `1` (default) or `0`, only inside a container that cannot run the sandbox |
+| `RENDER_DEADLINE_MS` | Optional, 10000 to 3600000, default 600000. The whole run is stopped after this long |
+
+Exit codes: `0` all good; `1` the run finished but a result could not be recorded, or a stored file was left behind (the log line `ORPHAN_FILES` names it); `2` wrong settings, no connection, or not the `render_worker` role; `3` the database failed during the run; `4` the run passed its deadline. Make the scheduler alert on anything but `0`.
+Logs are one JSON line per event with ids and outcomes only. A wrong setting is reported by its name, never its value.
+
+Storage (`src/render/storage.ts`): every upload says `x-upsert: false`, and any answer other than a clean success fails the upload, so a file is never overwritten. Only names of the form `pdf/<document id>/<name>.pdf` and `preview/<document id>/<name>.pdf` are accepted.
+Which token to use is the Developer's decision. The service key works; a token that can write only to this one bucket is safer, but whether the hosted project accepts one has not been tested here.
+How the hosted Storage service answers a duplicate upload is not documented in the pages I could read; the code does not depend on it (any non-success fails the upload, and every file name already carries the job number and attempt).
+
+## The customer share function (`supabase/functions/share/`)
+
+`handler.ts` holds every rule and uses only web-standard APIs; `deps.ts` makes the real database and Storage calls with plain `fetch`; `index.ts` only starts `Deno.serve`. `share.test.ts` (22 tests) runs the handler against fakes and `deps.ts` against a local fake HTTP server. `index.ts` is not run by the tests (Deno is not part of the test setup).
+
+Routes (all under `/functions/v1/share`): `POST /resolve` and `POST /view` take `{"token": "<64 hex characters>"}`; `GET /preview/<token>` gives chat and social link previews (business name and document type only).
+Rules: the client key is a keyed hash of the caller's address made on the server (callers cannot choose it); the PDF link is signed for at most 600 seconds and only after the database accepts the token; unknown, revoked, expired and malformed links all give the same 404; a rate limit gives 429; programs that fetch links on their own (chat previews, crawlers, scanners, no User-Agent) get the bare preview, are refused on `/resolve` and are never counted on `/view`; the token and the caller's address are never logged (a short hash prefix of the token is); every answer is `no-store`, `no-referrer`, `noindex` and cannot be framed.
+
+Settings (`supabase secrets set NAME=value`; `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` are provided by the platform): `SHARE_ALLOWED_ORIGIN` (the customer page address), `SHARE_CLIENT_PEPPER` (random, at least 32 characters; changing it resets everyone's rate-limit and view history), `SHARE_BUCKET`, optional `SHARE_CLIENT_IP_HEADER` (default `cf-connecting-ip`) and `SHARE_TRUSTED_PROXY_HOPS` (default 1).
+Deploy with `supabase functions deploy share --no-verify-jwt` (customers have no account). Before going live, check that the header named in `SHARE_CLIENT_IP_HEADER` is really set by your platform and cannot be set by the caller; if it were, the rate limit could be dodged.
+Not verified against a hosted project: the exact answer shape of the Storage "sign" call. The code accepts only the documented shape and fails closed ("try again") on anything else.
+
+## The customer share page (`web/share/`)
+
+Three files the customer's browser loads: `index.html`, `share.css`, `share.js`, plus `format.js` (money, dates, the WhatsApp link and the page content built from the issued snapshot; no DOM, no network). It follows Google Modern Web Guidance (native elements, no libraries, ES modules, nothing stored in the browser). `web/share/share.test.ts` checks it against real snapshots from the real migrations and in real Chromium (`npm run test:web`; set `ENGINE_TEST_NO_SANDBOX=1` inside a container that cannot run the Chromium sandbox).
+
+The link is `https://<page address>/<folder>/index.html#<64 character token>`. The token sits after the `#`, so no server, log or referrer ever receives it. The page asks the share function for the document, shows it, and sends one view beacon only while the page is visible to a person. It shows: business details, document title and dates, customer, the item grid (scrolls inside its own box on a phone), totals, bank details with Copy account number (invoices and quotations only), Download PDF, Message us on WhatsApp (only when the business phone is a Nigerian number it can turn into a WhatsApp link), notes. A cancelled document says so in words and offers no download or bank details. Before the 10 minute download link runs out the page offers a fresh one.
+Before going live: open `index.html` and set `content` of the `share-api` meta tag to the address of the share function (for example `https://YOUR-PROJECT.supabase.co/functions/v1/share`, no trailing slash), and set `SHARE_ALLOWED_ORIGIN` of the share function to the address the page is served from. Serve the folder over https only. If your host lets you set headers, add `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff`, `X-Robots-Tag: noindex` and `Content-Security-Policy: frame-ancestors 'none'` (a meta tag cannot set the last one).
+Known limits: chat apps (WhatsApp, Slack) cannot see a `#` token, so a pasted link previews as this static page, not with the business name; giving them the business-name preview means serving links through the share function's `/preview/<token>` route, a hosting decision the playbook does not make. The page has no business colours or logo yet (no values in the playbook, and no logo until 11.11), and no amount in words (the PDF has it). The WhatsApp message text ("Hello, I am writing about Invoice ...") is mine, not the playbook's.
+
+## The staff PDF link function (`supabase/functions/pdf-link/`)
+
+`handler.ts` holds the rules, `deps.ts` makes the real database and Storage calls, `index.ts` only starts `Deno.serve`; `pdf-link.test.ts` (15 tests) runs the handler against the real database functions and the service layer against a local fake server. `index.ts` is not run by the tests (Deno is not part of the test setup).
+
+A signed-in staff member sends `POST` with `Authorization: Bearer <their access token>` and one of `{"kind":"document","document_id":"<uuid>"}` or `{"kind":"preview","job_id":<number>}`. The answer is `{kind, url, expires_in, filename}`: a signed link that lives 600 seconds at most. A preview link is cut to the time the preview has left (and refused when under 5 seconds are left).
+Rules: the database is asked AS THE CALLER with the caller's own token (functions `document_pdf_path`, migration 0022, and `preview_storage_path`), so the app's own rules decide who gets which file; only after the database says yes does the function use the service key, and only to sign that one path. A person without rights and a document that does not exist both get `404 not_found`; a PDF not drawn yet gets `409 not_ready`; a visitor token gets `403`; no or a bad token gets `401`. The path from the database must be a clean `pdf/<that document>/<name>.pdf` (or `preview/<id>/<name>.pdf`) or nothing is signed. Sign-in tokens, paths and document ids are never logged. Downloading works in every subscription state (it is a read).
+Settings (`supabase secrets set NAME=value`; `SUPABASE_URL`, `SUPABASE_ANON_KEY` and `SUPABASE_SERVICE_ROLE_KEY` are provided by the platform): `PDF_LINK_ALLOWED_ORIGIN` (the address the staff app is served from), `PDF_BUCKET` (the bucket the PDF worker uploads to). Deploy with the platform's sign-in check on (the default): `supabase functions deploy pdf-link`.
+Not verified against a hosted project: the exact error body PostgREST gives for a raised exception, the Storage "sign" answer shape, and that a function may import `../share/deps.ts` from its sibling folder at deploy time (if the deploy refuses, copy that file into `supabase/functions/_shared/` and change the import in `deps.ts`). No per-person rate limit and no download audit row exist (the playbook asks for neither). The ZIP of every issued PDF (9.8) is not served here: its worker is not built.
+
+## The device sync function (`supabase/functions/sync/`)
+
+`handler.ts` holds the rules, `crypto.ts` checks device signatures and signs leases, `deps.ts` makes the real database calls, `index.ts` only starts `Deno.serve`; `sync.test.ts` (20 tests) runs the handler against the real database functions as the `sync_service` role, with real ECDSA keys. `index.ts` is not run by the tests (Deno is not part of the test setup) and is not type-checked (it imports `npm:pg`).
+
+Four routes, all `POST` with a JSON body and no sign-in header (the signature is the proof of identity):
+- `/lease`: `{device_id, signed_at, signature}`. `signed_at` is epoch seconds and must be within 300 seconds of the server clock. The answer is `{lease}`, a standard ES256 JWS token the app can verify offline with the public key printed by `scripts/make-lease-key.mjs`. A revoked device or a deactivated user gets a SIGNED `{revoked:true, reason}` lease, so the app wipes itself only on a genuine message.
+- `/catalogue`: `{device_id, signed_at, signature}`, signed as `hestrum-catalogue-v1` (device id and signed_at, one per line), same 300 second window and the same refusals as a lease. The answer is `{version, items}`: every active catalogue item (`id`, `name`, `unit` or null, `default_price_kobo` as a string), at most 2000. A person who may not draft gets the version and an empty list. The phone asks for it when a pull's `catalog_version` differs from the version it holds, and replaces its list. A price is a default only: a document line carries its own price and the server recomputes every total.
+- `/pull`: `{device_id, signed_at, cursor, signature}`; `cursor` is `null` (from the start) or the digit string the last page returned, and it is part of what is signed (`hestrum-pull-v1`, device id, signed_at, cursor, one per line, an empty line for null). Same 300 second window as a lease. The answer is `{cursor, has_more, items, catalog_version, settings, server_time}`. Ask again with the new cursor while `has_more` is true; keep a cursor only after the page's items are stored. A retired device or person gets the same `401` as a bad signature. Each item is one document: id, type, status, `revision`, number, customer, discount, VAT state, dates, `total_kobo`, `seq` (money, quantities, revision and seq are strings); drafts and pending quotations/invoices carry their lines, issued ones do not; waybills carry their waybill row and lines. Open items: a deleted document would need a tombstone (no delete path exists yet), customer renames show on the next change to a document, and a transaction held open longer than 5 seconds is not covered by the settling delay.
+- `/intent`: `{device_id, idempotency_key, nonce, kind, client_time, payload_json, signature}`. `payload_json` is the exact JSON text that was signed (max 8,192 characters). The answer is `{result:{intent_id, status, code, document_id, number, duplicate}}`; `status` is applied, ignored, attention or rejected, and a retry of the same key returns the same result with `duplicate:true`. A `409 dependency_pending` means the action named in the payload's `depends_on` has not reached the server yet: nothing was recorded, and the app sends it again after the earlier one.
+
+How the playbook's 12.6 result codes appear: APPLIED is `status: applied`; DUPLICATE is `duplicate: true`; STALE_REVISION, RATE_CHANGED, TOTAL_CHANGED, ACCESS_GRACE, ACCESS_EXPIRED, FOUR_EYES and DEPENDENCY_REJECTED (and the others the database raises) arrive in `code` with `status` attention or rejected; CAPABILITY_REVOKED and DEVICE_REVOKED are `rejected`. INVALID_SIGNATURE is the identical `401`; for a registered device the server also writes one audit note an hour (kind only) for the Owner. Not built yet: `sync_pull` (what the phone downloads, including each document's `revision`) and payment intents.
+
+What the device signs (ECDSA P-256 / SHA-256, 64 byte IEEE P1363 signature, base64url, 86 characters), with `\n` as a line break:
+- lease: `hestrum-lease-v1`, device id, signed_at
+- intent: `hestrum-intent-v1`, device id, idempotency key, nonce, kind, client time, payload_json exactly as sent
+
+The registered public key may be SPKI or the raw 65 byte point, in base64 or base64url. An unknown device, a wrong key, an altered field, a stale time and a malformed signature all get the same `401 invalid_signature`; a bad request shape gets `400`; a database fault gets `502 try_again`. Logs carry only an 8 character device prefix and a bare error code, never the payload, the signature or the key.
+
+Set up once:
+1. `node scripts/make-lease-key.mjs <key-id>` prints `LEASE_KEY_ID`, `LEASE_SIGNING_KEY` (secret) and `LEASE_PUBLIC_KEY` (goes into the app).
+2. In the SQL editor, as the owner of the database: `alter role sync_service with login password '<long random password>';` The function connects to Postgres directly as that role (PostgREST cannot switch to it); use the pooled connection string with that user.
+3. `supabase secrets set SYNC_DB_URL=... LEASE_SIGNING_KEY=... LEASE_KEY_ID=... SYNC_ALLOWED_ORIGIN=<the address the staff app is served from>`
+4. `supabase functions deploy sync --no-verify-jwt` (a phone with an expired session must still be able to ask; the signature is the check).
+
+Not verified against a hosted project: `npm:pg` inside a Deno edge function, and that a function may import `../share/deps.ts` from its sibling folder at deploy time. No rate limit exists on this function. The phone-side code is in `web/sync/`.
+
+## The phone side of device sync (`web/sync/`)
+
+Plain ES modules with no page and no framework, so any screen can use them. `sync-client.test.ts` (14 tests, including the 409 answer, pull and catalogue) runs the client against the real sync handler and real database functions; `idb-store.test.ts` (1 test) runs the key store in a real Chromium, which the test setup already needs for the PDF engine (set `ENGINE_TEST_NO_SANDBOX=1` inside a container).
+
+- `device-key.js`: `loadOrCreateDeviceKey(store)` makes an ECDSA P-256 key that is NON-EXTRACTABLE (it can sign but can never be read out) and returns its public half (SPKI, base64) for registration. A stored key that is readable-out or malformed is refused with `DEVICE_KEY_UNSAFE`, never replaced.
+- `idb-store.js`: keeps that key in IndexedDB as a key object. Nothing secret goes in `localStorage`.
+- `client.js`: `createSyncClient({baseUrl, deviceId, deviceKey, leasePublicKey, leaseKid})` gives `requestLease()`, `prepareIntent({kind, payload})` and `sendIntent(signedIntent)`. Every answer is a plain object with a `kind`: `lease`, `revoked`, `result`, `retry` (no network, time limit, server fault), `rejected` (the server did not accept the signature: unknown device, or the phone clock is more than 5 minutes off), `bad_request`, `invalid_response`, `invalid_lease` or `aborted`. Store the object `prepareIntent` returns in the queue and send that same record again on a retry; the server tells a retry from a new action by its key and nonce.
+- `lease.js`: `verifyLeaseToken` checks the lease offline against the one public key built into the app (ES256 only, key id checked). `evaluateLease({claims, nowMs, lastServerMs})` answers `full`, `expiring` (24 hours or less left), `read_only` (expired; unsynced work is kept), `suspect` (device clock more than 5 minutes behind the latest server time seen; read-only until it syncs), `revoked` (wipe) or `none`. `canWrite` and `mustWipe` turn that into the two decisions. The app must save the `lastServerMs` the answer returns and pass it back next time.
+
+Not built: the local encrypted database, the PIN or biometric unlock, the queue that stores and retries prepared actions, the sync centre screen, and the service worker. The ADR for encryption at rest (Playbook 10.6) is still to be decided. Checked only in Chromium; Safari and Firefox are not tested here.
+
+## Not built yet
+
+The mail provider adapter and the entry point that runs `tick` (the playbook names no email provider), the logo, the authorised signature box and the stamp box (playbook 11.11), the CANCELLED watermark (the worker passes only the snapshot, not the status), the ZIP-of-all-PDFs download function and the phone's local database, unlock and queue and the staff screens (React PWA),
+the retention setting, the signature, stamp and logo handling, and the two-connection concurrency test
+(the in-memory database used by the tests has a single connection, so row-locking under real concurrency is untested).
+
+## Rules this code follows
+
+- Money is always whole kobo as `bigint`. No floating point anywhere.
+- Identity and role come from the server session, never from anything the browser sends.
+- Access mode (full, read only, blocked) is derived from dates with the database clock.
+- Audit, maintenance, price, payment, snapshot and sync-ledger records cannot be updated or deleted.
+- Every change goes through a function that checks the capability first; tables are not writable by staff directly.
