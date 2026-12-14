@@ -8,6 +8,7 @@ import { handle, type SyncDeps } from '../../supabase/functions/sync/handler.ts'
 import { createSyncDb, type SqlClient } from '../../supabase/functions/sync/deps.ts';
 import { createLeaseSigner, verifySignature, importPublicKey } from '../../supabase/functions/sync/crypto.ts';
 import { createSyncClient, LEASE_REPLAY_WINDOW_S } from './client.js';
+import { pullMessage } from './messages.js';
 import { createDeviceKey, loadOrCreateDeviceKey, signMessage } from './device-key.js';
 import { evaluateLease, verifyLeaseToken, canWrite, mustWipe, CLOCK_SKEW_MS, EXPIRY_WARNING_MS } from './lease.js';
 import { base64ToBytes, bytesToBase64Url } from './codec.js';
@@ -290,6 +291,37 @@ test('C11 each request carries only what the server needs: no cookies, no sign-i
   assert.deepEqual(Object.keys(JSON.parse(seen[0]!.init.body as string)).sort(), ['device_id', 'signature', 'signed_at']);
   assert.deepEqual(Object.keys(JSON.parse(seen[1]!.init.body as string)).sort(), ['client_time', 'device_id', 'idempotency_key', 'kind', 'nonce', 'payload_json', 'signature']);
   assert.ok(logs.every((l) => !l.includes(intent.signature) && !l.includes(id)));
+});
+
+test('C13 pull: the phone signs the cursor, reads a page from the real server and database, keeps paging from the cursor, and refuses answers that are not a page', async () => {
+  assert.equal(pullMessage('dev-1', 1700000000, null), 'hestrum-pull-v1\ndev-1\n1700000000\n');
+  assert.equal(pullMessage('dev-1', 1700000000, '42'), 'hestrum-pull-v1\ndev-1\n1700000000\n42');
+  const id = await draftWaybill();
+  await db.exec("update doc_changes set changed_at = changed_at - interval '1 minute'");
+  const phone = phoneFor(P1);
+  const a = await phone.pull(null);
+  assert.equal(a.kind, 'page'); if (a.kind !== 'page') return;
+  assert.ok(a.items.some((x) => x.id === id)); assert.equal(typeof a.cursor, 'string');
+  const b = await phone.pull(a.cursor);
+  assert.deepEqual(b.kind === 'page' ? [b.items.length, b.hasMore, b.cursor] : b, [0, false, a.cursor]);
+  await assert.rejects(() => phone.pull('abc'), /CURSOR_INVALID/);
+  await assert.rejects(() => phone.pull('-1'), /CURSOR_INVALID/);
+  // A retired phone gets the refusal outcome and no data.
+  const gone = await registerPhone('Retired pull phone'); await owner('select revoke_device($1)', [gone.id]);
+  assert.deepEqual(await phoneFor(gone).pull(null), { kind: 'rejected' });
+  // Answers that are not a page, a cursor that goes backwards, and the transport failures.
+  const fixed = (body: unknown, status = 200) => ({ fetch: (async () => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })) as unknown as typeof fetch });
+  const GHOST = '11111111-1111-1111-1111-111111111111';
+  const good = { cursor: '10', has_more: false, items: [] };
+  assert.equal((await phoneFor(P1, fixed(good)).pull('5')).kind, 'page');
+  for (const bad of [{ ...good, cursor: 10 }, { ...good, cursor: '4' }, { ...good, has_more: 'no' }, { ...good, items: {} }, { ...good, items: [{ id: 'x', seq: '1' }] }, { ...good, items: [{ id: GHOST, seq: 1 }] }, null, []]) {
+    assert.deepEqual(await phoneFor(P1, fixed(bad)).pull('5'), { kind: 'invalid_response' }, JSON.stringify(bad));
+  }
+  assert.deepEqual(await phoneFor(P1, fixed({}, 502)).pull(null), { kind: 'retry' });
+  assert.deepEqual(await phoneFor(P1, fixed({}, 409)).pull(null), { kind: 'retry' });
+  assert.deepEqual(await phoneFor(P1, fixed({}, 400)).pull(null), { kind: 'bad_request' });
+  const ac = new AbortController(); ac.abort();
+  assert.deepEqual(await phoneFor(P1).pull(null, { signal: ac.signal }), { kind: 'aborted' });
 });
 
 test('C12 the sources hold no browser storage of secrets, no HTML injection, no eval, no jQuery', () => {
