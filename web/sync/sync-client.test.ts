@@ -8,7 +8,7 @@ import { handle, type SyncDeps } from '../../supabase/functions/sync/handler.ts'
 import { createSyncDb, type SqlClient } from '../../supabase/functions/sync/deps.ts';
 import { createLeaseSigner, verifySignature, importPublicKey } from '../../supabase/functions/sync/crypto.ts';
 import { createSyncClient, LEASE_REPLAY_WINDOW_S } from './client.js';
-import { pullMessage } from './messages.js';
+import { catalogueMessage, pullMessage } from './messages.js';
 import { createDeviceKey, loadOrCreateDeviceKey, signMessage } from './device-key.js';
 import { evaluateLease, verifyLeaseToken, canWrite, mustWipe, CLOCK_SKEW_MS, EXPIRY_WARNING_MS } from './lease.js';
 import { base64ToBytes, bytesToBase64Url } from './codec.js';
@@ -312,9 +312,9 @@ test('C13 pull: the phone signs the cursor, reads a page from the real server an
   // Answers that are not a page, a cursor that goes backwards, and the transport failures.
   const fixed = (body: unknown, status = 200) => ({ fetch: (async () => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })) as unknown as typeof fetch });
   const GHOST = '11111111-1111-1111-1111-111111111111';
-  const good = { cursor: '10', has_more: false, items: [] };
+  const good = { cursor: '10', has_more: false, items: [], catalog_version: '3' };
   assert.equal((await phoneFor(P1, fixed(good)).pull('5')).kind, 'page');
-  for (const bad of [{ ...good, cursor: 10 }, { ...good, cursor: '4' }, { ...good, has_more: 'no' }, { ...good, items: {} }, { ...good, items: [{ id: 'x', seq: '1' }] }, { ...good, items: [{ id: GHOST, seq: 1 }] }, null, []]) {
+  for (const bad of [{ ...good, catalog_version: 3 }, { ...good, catalog_version: 'x' }, { cursor: '10', has_more: false, items: [] }, { ...good, cursor: 10 }, { ...good, cursor: '4' }, { ...good, has_more: 'no' }, { ...good, items: {} }, { ...good, items: [{ id: 'x', seq: '1' }] }, { ...good, items: [{ id: GHOST, seq: 1 }] }, null, []]) {
     assert.deepEqual(await phoneFor(P1, fixed(bad)).pull('5'), { kind: 'invalid_response' }, JSON.stringify(bad));
   }
   assert.deepEqual(await phoneFor(P1, fixed({}, 502)).pull(null), { kind: 'retry' });
@@ -322,6 +322,32 @@ test('C13 pull: the phone signs the cursor, reads a page from the real server an
   assert.deepEqual(await phoneFor(P1, fixed({}, 400)).pull(null), { kind: 'bad_request' });
   const ac = new AbortController(); ac.abort();
   assert.deepEqual(await phoneFor(P1).pull(null, { signal: ac.signal }), { kind: 'aborted' });
+});
+
+test('C14 catalogue: the phone signs the request, reads the real server\'s list, and refuses answers that are not a catalogue', async () => {
+  assert.equal(catalogueMessage('dev-1', 1700000000), 'hestrum-catalogue-v1\ndev-1\n1700000000');
+  await owner(`select save_catalog_item(null, '{"name":"Cement 50kg","unit":"bag","default_price_kobo":"4500000"}'::jsonb)`);
+  const phone = phoneFor(P1);
+  const a = await phone.catalogue();
+  assert.equal(a.kind, 'catalogue'); if (a.kind !== 'catalogue') return;
+  assert.deepEqual(a.items.map((i) => [i.name, i.unit, i.default_price_kobo]), [['Cement 50kg', 'bag', '4500000']]);
+  const p = await phone.pull(null); assert.equal(p.kind === 'page' ? p.catalogVersion : null, a.version, 'the pull and the catalogue agree on the version');
+  const gone = await registerPhone('Retired catalogue phone'); await owner('select revoke_device($1)', [gone.id]);
+  assert.deepEqual(await phoneFor(gone).catalogue(), { kind: 'rejected' });
+  const fixed = (body: unknown, status = 200) => ({ fetch: (async () => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })) as unknown as typeof fetch });
+  const ID = '11111111-1111-1111-1111-111111111111';
+  const row = { id: ID, name: 'Sand', unit: null, default_price_kobo: '100' };
+  assert.deepEqual(await phoneFor(P1, fixed({ version: '2', items: [row] })).catalogue(), { kind: 'catalogue', version: '2', items: [row] });
+  const many = Array.from({ length: 2001 }, () => row);
+  for (const bad of [null, [], { version: 2, items: [] }, { version: 'x', items: [] }, { version: '2' }, { version: '2', items: {} }, { version: '2', items: many },
+      { version: '2', items: [{ ...row, id: 'x' }] }, { version: '2', items: [{ ...row, name: '  ' }] }, { version: '2', items: [{ ...row, name: 5 }] }, { version: '2', items: [{ ...row, unit: 5 }] },
+      { version: '2', items: [{ ...row, default_price_kobo: 100 }] }, { version: '2', items: [{ ...row, default_price_kobo: '-1' }] }, { version: '2', items: [{ ...row, default_price_kobo: '1.5' }] }, { version: '2', items: [{ ...row, default_price_kobo: '1'.repeat(14) }] }, { version: '2', items: [{ ...row, unit: undefined }] }]) {
+    assert.deepEqual(await phoneFor(P1, fixed(bad)).catalogue(), { kind: 'invalid_response' }, JSON.stringify(bad)?.slice(0, 90));
+  }
+  assert.deepEqual(await phoneFor(P1, fixed({}, 502)).catalogue(), { kind: 'retry' });
+  assert.deepEqual(await phoneFor(P1, fixed({}, 400)).catalogue(), { kind: 'bad_request' });
+  const ac = new AbortController(); ac.abort();
+  assert.deepEqual(await phoneFor(P1).catalogue({ signal: ac.signal }), { kind: 'aborted' });
 });
 
 test('C12 the sources hold no browser storage of secrets, no HTML injection, no eval, no jQuery', () => {
