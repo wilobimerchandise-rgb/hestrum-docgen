@@ -1,4 +1,4 @@
-// The database side of the sync function: the four functions the `sync_service` role may call (migrations 0013, 0023 and 0024), and nothing else.
+// The database side of the sync function: the five functions the `sync_service` role may call (migrations 0013, 0023, 0024 and 0025), and nothing else.
 // `client` is any object with a node-postgres style query(text, params), connected AS the sync_service role, never the service key.
 // Every answer is checked before use: a malformed row throws, so the phone never receives a lease or a result built from half-understood data.
 
@@ -34,6 +34,11 @@ export function createSyncDb(client: SqlClient): SyncDb {
     async applyIntent(a: IntentArgs) {
       const r = await one(client, 'select sync_apply_intent($1::uuid, $2, $3, $4, $5::jsonb, $6::timestamptz) as r', [a.deviceId, a.idempotencyKey, a.nonce, a.kind, JSON.stringify(a.payload), a.clientTime]);
       if (typeof r.status !== 'string') throw new Error('SYNC_ANSWER_INVALID');
+      return r;
+    },
+    async pull(deviceId, cursor) {
+      const r = await one(client, 'select sync_pull($1::uuid, $2) as r', [deviceId, cursor]);
+      if (typeof r.cursor !== 'string' || typeof r.has_more !== 'boolean' || !Array.isArray(r.items)) throw new Error('SYNC_ANSWER_INVALID');
       return r;
     },
     async noteBadSignature(deviceId, kind) {
