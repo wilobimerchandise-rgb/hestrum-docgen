@@ -4,6 +4,7 @@
 //   POST /lease   "I am device D, it is time T": answered with a signed lease (who the user is, what they may do, when the plan ends and when the
 //                 lease runs out). A revoked device or a deactivated user is answered with a SIGNED "revoked" message, so the app wipes itself only
 //                 on a message that really came from the server.
+//   POST /pull    "give me what changed since my cursor": the documents this person may see, a page at a time (migration 0025). Signed like a lease.
 //   POST /intent  one queued action (issue / deliver / cancel a waybill) signed by the device. The signature is checked here (Postgres cannot check
 //                 ECDSA); the database then re-checks everything it can know and records the outcome once, so a retry never makes a second number.
 //
@@ -21,6 +22,8 @@ export interface SyncDb {
   deviceKey(deviceId: string): Promise<{ publicKey: string; revoked: boolean } | null>;
   leaseClaims(deviceId: string): Promise<Record<string, unknown>>;
   applyIntent(args: IntentArgs): Promise<Record<string, unknown>>;
+  /** One page of changes after `cursor` (null = from the start) for the device's user. */
+  pull(deviceId: string, cursor: string | null): Promise<Record<string, unknown>>;
   /** Tells the Owner's audit trail that a known device sent a request that failed its signature check. Answers nothing; rate-limited in the database. */
   noteBadSignature(deviceId: string, kind: string | null): Promise<void>;
 }
@@ -39,12 +42,15 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const KEY_TEXT = /^[A-Za-z0-9_-]{8,100}$/;
 const KIND = /^[a-z]{1,20}\.[a-z_]{1,30}$/;
 const TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?(Z|[+-]\d{2}:\d{2})$/;
+const CURSOR = /^[0-9]{1,18}$/;
 const SIGNATURE = /^[A-Za-z0-9_-]{86}$/;
 const STATUSES = new Set(['applied', 'ignored', 'attention', 'rejected']);
 
 // What the phone signs. Fixed text, one field per line, the payload last (the other fields cannot contain a line break, so no field can be moved
 // into another). The version word in front means a signature made for one purpose can never be replayed as another.
 export const leaseMessage = (deviceId: string, signedAt: number): string => `hestrum-lease-v1\n${deviceId}\n${signedAt}`;
+/** The cursor is part of what is signed, so a request cannot be re-pointed at another position. An empty line stands for "from the start". */
+export const pullMessage = (deviceId: string, signedAt: number, cursor: string | null): string => `hestrum-pull-v1\n${deviceId}\n${signedAt}\n${cursor ?? ''}`;
 export const intentMessage = (a: { deviceId: string; idempotencyKey: string; nonce: string; kind: string; clientTime: string; payloadJson: string }): string =>
   `hestrum-intent-v1\n${a.deviceId}\n${a.idempotencyKey}\n${a.nonce}\n${a.kind}\n${a.clientTime}\n${a.payloadJson}`;
 
@@ -86,7 +92,7 @@ export async function handle(req: Request, deps: SyncDeps): Promise<Response> {
     }
     return new Response(null, { status: 204, headers: h });
   }
-  const route = /\/(lease|intent)\/?$/.exec(new URL(req.url).pathname)?.[1];
+  const route = /\/(lease|intent|pull)\/?$/.exec(new URL(req.url).pathname)?.[1];
   if (route === undefined) return json(config, req, 404, { error: 'not_found' });
   if (req.method !== 'POST') return json(config, req, 405, { error: 'method_not_allowed' }, { Allow: 'POST, OPTIONS' });
 
@@ -99,9 +105,14 @@ export async function handle(req: Request, deps: SyncDeps): Promise<Response> {
   // Work out exactly what was signed, from the request alone.
   let message: string;
   let intent: IntentArgs | null = null;
-  if (route === 'lease') {
+  let pullCursor: string | null = null;
+  if (route === 'lease' || route === 'pull') {
     if (typeof b.signed_at !== 'number' || !Number.isSafeInteger(b.signed_at) || b.signed_at < 1) return bad();
-    message = leaseMessage(deviceId, b.signed_at);
+    if (route === 'pull') {
+      if (b.cursor !== null && (typeof b.cursor !== 'string' || !CURSOR.test(b.cursor))) return bad();
+      pullCursor = b.cursor;
+      message = pullMessage(deviceId, b.signed_at, pullCursor);
+    } else message = leaseMessage(deviceId, b.signed_at);
     // A request signed long ago (or in the future) cannot be replayed to fetch a fresh lease.
     if (Math.abs(Math.floor(deps.now() / 1000) - b.signed_at) > config.windowSeconds) { logger.info('sync_refused', { route, device: who, why: 'time' }); return json(config, req, 401, NOT_SIGNED); }
   } else {
@@ -136,6 +147,12 @@ export async function handle(req: Request, deps: SyncDeps): Promise<Response> {
       logger.info('sync_lease', { device: who, revoked });
       return json(config, req, 200, { lease: token });
     }
+    if (route === 'pull') {
+      const p = await db.pull(deviceId, pullCursor);
+      if (typeof p.cursor !== 'string' || !CURSOR.test(p.cursor) || typeof p.has_more !== 'boolean' || !Array.isArray(p.items)) throw new Error('PULL_ANSWER_INVALID');
+      logger.info('sync_pull', { device: who, items: p.items.length, more: p.has_more });
+      return json(config, req, 200, { cursor: p.cursor, has_more: p.has_more, items: p.items, settings: p.settings ?? null, server_time: p.server_time ?? null });
+    }
     const r = await db.applyIntent(intent!);
     if (typeof r.status !== 'string' || !STATUSES.has(r.status)) throw new Error('INTENT_ANSWER_INVALID');
     logger.info('sync_intent', { device: who, kind: intent!.kind, status: r.status, code: typeof r.code === 'string' ? r.code : null, duplicate: r.duplicate === true });
@@ -143,10 +160,10 @@ export async function handle(req: Request, deps: SyncDeps): Promise<Response> {
     return json(config, req, 200, { result: { intent_id: r.intent_id ?? null, status: r.status, code: r.code ?? null, document_id: r.document_id ?? null, number: r.number ?? null, duplicate: r.duplicate === true } });
   } catch (e) {
     const msg = e instanceof Error ? e.message : '';
-    if (/DEVICE_UNKNOWN/.test(msg)) return json(config, req, 401, NOT_SIGNED);
+    if (/^(DEVICE_UNKNOWN|DEVICE_REVOKED|USER_DEACTIVATED)/.test(msg)) return json(config, req, 401, NOT_SIGNED);     // a pull from a retired device or person gets nothing, and says nothing
     // The action this one depends on has not reached the server yet. Nothing was recorded; the phone sends it again after the earlier one.
     if (/^DEPENDENCY_PENDING/.test(msg)) { logger.info('sync_refused', { route, device: who, why: 'dependency_pending' }); return json(config, req, 409, { error: 'dependency_pending' }); }
-    if (/^(IDEMPOTENCY_KEY_INVALID|NONCE_INVALID|KIND_INVALID|PAYLOAD_INVALID|CLIENT_TIME_REQUIRED)/.test(msg)) { logger.info('sync_refused', { route, device: who, why: 'invalid' }); return bad(); }
+    if (/^(IDEMPOTENCY_KEY_INVALID|NONCE_INVALID|KIND_INVALID|PAYLOAD_INVALID|CLIENT_TIME_REQUIRED|CURSOR_INVALID)/.test(msg)) { logger.info('sync_refused', { route, device: who, why: 'invalid' }); return bad(); }
     logger.error('sync_db_failed', { route, device: who, step: 'apply', error: safeError(e) });
     return json(config, req, 502, { error: 'try_again' });
   }
