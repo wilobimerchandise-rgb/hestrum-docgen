@@ -122,7 +122,7 @@ await settle();
 
 await t('P1 first pull: every item has the documented shape, money and revision are strings, the feed order follows the seq', async () => {
   const r = await pull(OWNER_DEV);
-  assert.deepEqual(Object.keys(r).sort(), ['cursor', 'has_more', 'items', 'server_time', 'settings']);
+  assert.deepEqual(Object.keys(r).sort(), ['catalog_version', 'cursor', 'has_more', 'items', 'server_time', 'settings']);
   assert.equal(typeof r.cursor, 'string'); assert.match(r.cursor, /^[0-9]{1,18}$/);
   assert.deepEqual(r.settings, { vat_enabled: false, vat_rate_bp: '750' });
   const it = r.items.find((x) => x.id === inv1);
