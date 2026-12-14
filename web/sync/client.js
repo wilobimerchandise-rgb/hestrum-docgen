@@ -3,13 +3,14 @@
 // secrets here; the device key comes in from device-key.js and every answer comes back as a plain object saying what happened, so a screen can decide
 // what to show. Every request has a time limit and can be cancelled. Nothing is retried here: the caller's queue decides when.
 import { signMessage } from './device-key.js';
-import { intentMessage, leaseMessage } from './messages.js';
+import { intentMessage, leaseMessage, pullMessage } from './messages.js';
 import { verifyLeaseToken } from './lease.js';
 
 const KEY_TEXT = /^[A-Za-z0-9_-]{8,100}$/;
 const KIND = /^[a-z]{1,20}\.[a-z_]{1,30}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAX_PAYLOAD_CHARS = 8192;
+const CURSOR = /^[0-9]{1,18}$/;
 const STATUSES = ['applied', 'ignored', 'attention', 'rejected'];
 export const LEASE_REPLAY_WINDOW_S = 300;
 
@@ -21,6 +22,11 @@ export const LEASE_REPLAY_WINDOW_S = 300;
 /** @typedef {{ kind: 'retry' } | { kind: 'aborted' } | { kind: 'rejected' } | { kind: 'bad_request' } | { kind: 'invalid_response' }} Failure */
 /** @typedef {Failure | { kind: 'invalid_lease' } | { kind: 'lease', token: string, claims: import('./lease.js').Claims } | { kind: 'revoked', reason: string, claims: import('./lease.js').Claims, token: string }} LeaseOutcome */
 /** @typedef {Failure | { kind: 'result', result: IntentResult }} IntentOutcome */
+/**
+ * @typedef {Record<string, unknown> & { id: string, seq: string }} PulledDocument
+ * One document as the server describes it (see migration 0025). Money, quantities, the revision and the seq are strings.
+ */
+/** @typedef {Failure | { kind: 'page', cursor: string, hasMore: boolean, items: PulledDocument[], settings: unknown }} PullOutcome */
 
 /**
  * @param {{
@@ -109,7 +115,30 @@ export function createSyncClient(o) {
     return { kind: 'result', result: /** @type {IntentResult} */ ({ intent_id: result.intent_id, status: result.status, code: result.code, document_id: result.document_id, number: result.number, duplicate: result.duplicate }) };
   }
 
-  return { requestLease, prepareIntent, sendIntent };
+  /**
+   * Asks for one page of changes after `cursor` (null = from the start). Keep the returned cursor only after the items of that page are safely stored,
+   * and ask again while `hasMore` is true. Items are the person's own documents as of the server; a document that comes again replaces the older copy.
+   * @param {string | null} cursor @param {{ signal?: AbortSignal }} [opts] @returns {Promise<PullOutcome>}
+   */
+  async function pull(cursor, opts = {}) {
+    if (cursor !== null && (typeof cursor !== 'string' || !CURSOR.test(cursor))) throw new Error('CURSOR_INVALID');
+    const signedAt = Math.floor(now() / 1000);
+    const signature = await signMessage(o.deviceKey, pullMessage(deviceId, signedAt, cursor));
+    const r = await post('pull', { device_id: deviceId, signed_at: signedAt, cursor, signature }, opts.signal);
+    if (r.kind !== 'http') return r;
+    if (r.status !== 200) return failure(r.status);
+    const b = r.body;
+    if (!isObject(b) || typeof b.cursor !== 'string' || !CURSOR.test(b.cursor) || typeof b.has_more !== 'boolean' || !Array.isArray(b.items)) return { kind: 'invalid_response' };
+    if (cursor !== null && BigInt(b.cursor) < BigInt(cursor)) return { kind: 'invalid_response' };      // a cursor never goes back
+    /** @type {PulledDocument[]} */ const items = [];
+    for (const it of b.items) {
+      if (!isObject(it) || typeof it.id !== 'string' || !UUID.test(it.id) || typeof it.seq !== 'string' || !CURSOR.test(it.seq)) return { kind: 'invalid_response' };
+      items.push(/** @type {PulledDocument} */ (it));
+    }
+    return { kind: 'page', cursor: b.cursor, hasMore: b.has_more, items, settings: b.settings ?? null };
+  }
+
+  return { requestLease, prepareIntent, sendIntent, pull };
 }
 
 /** @param {unknown} v @returns {v is Record<string, unknown>} */
