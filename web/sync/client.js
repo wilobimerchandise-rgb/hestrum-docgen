@@ -3,7 +3,7 @@
 // secrets here; the device key comes in from device-key.js and every answer comes back as a plain object saying what happened, so a screen can decide
 // what to show. Every request has a time limit and can be cancelled. Nothing is retried here: the caller's queue decides when.
 import { signMessage } from './device-key.js';
-import { intentMessage, leaseMessage, pullMessage } from './messages.js';
+import { catalogueMessage, intentMessage, leaseMessage, pullMessage } from './messages.js';
 import { verifyLeaseToken } from './lease.js';
 
 const KEY_TEXT = /^[A-Za-z0-9_-]{8,100}$/;
@@ -26,7 +26,9 @@ export const LEASE_REPLAY_WINDOW_S = 300;
  * @typedef {Record<string, unknown> & { id: string, seq: string }} PulledDocument
  * One document as the server describes it (see migration 0025). Money, quantities, the revision and the seq are strings.
  */
-/** @typedef {Failure | { kind: 'page', cursor: string, hasMore: boolean, items: PulledDocument[], settings: unknown }} PullOutcome */
+/** @typedef {Failure | { kind: 'page', cursor: string, hasMore: boolean, items: PulledDocument[], catalogVersion: string, settings: unknown }} PullOutcome */
+/** @typedef {{ id: string, name: string, unit: string | null, default_price_kobo: string }} CatalogueItem One reusable item. The price is only a default: a document line keeps its own price. */
+/** @typedef {Failure | { kind: 'catalogue', version: string, items: CatalogueItem[] }} CatalogueOutcome */
 
 /**
  * @param {{
@@ -128,17 +130,38 @@ export function createSyncClient(o) {
     if (r.kind !== 'http') return r;
     if (r.status !== 200) return failure(r.status);
     const b = r.body;
-    if (!isObject(b) || typeof b.cursor !== 'string' || !CURSOR.test(b.cursor) || typeof b.has_more !== 'boolean' || !Array.isArray(b.items)) return { kind: 'invalid_response' };
+    if (!isObject(b) || typeof b.cursor !== 'string' || !CURSOR.test(b.cursor) || typeof b.has_more !== 'boolean' || !Array.isArray(b.items) || typeof b.catalog_version !== 'string' || !CURSOR.test(b.catalog_version)) return { kind: 'invalid_response' };
     if (cursor !== null && BigInt(b.cursor) < BigInt(cursor)) return { kind: 'invalid_response' };      // a cursor never goes back
     /** @type {PulledDocument[]} */ const items = [];
     for (const it of b.items) {
       if (!isObject(it) || typeof it.id !== 'string' || !UUID.test(it.id) || typeof it.seq !== 'string' || !CURSOR.test(it.seq)) return { kind: 'invalid_response' };
       items.push(/** @type {PulledDocument} */ (it));
     }
-    return { kind: 'page', cursor: b.cursor, hasMore: b.has_more, items, settings: b.settings ?? null };
+    return { kind: 'page', cursor: b.cursor, hasMore: b.has_more, items, catalogVersion: b.catalog_version, settings: b.settings ?? null };
   }
 
-  return { requestLease, prepareIntent, sendIntent, pull };
+  /**
+   * Fetches the whole catalogue. Ask when a pull's `catalogVersion` differs from the version you hold; replace the stored list with this one.
+   * @param {{ signal?: AbortSignal }} [opts] @returns {Promise<CatalogueOutcome>}
+   */
+  async function catalogue(opts = {}) {
+    const signedAt = Math.floor(now() / 1000);
+    const signature = await signMessage(o.deviceKey, catalogueMessage(deviceId, signedAt));
+    const r = await post('catalogue', { device_id: deviceId, signed_at: signedAt, signature }, opts.signal);
+    if (r.kind !== 'http') return r;
+    if (r.status !== 200) return failure(r.status);
+    const b = r.body;
+    if (!isObject(b) || typeof b.version !== 'string' || !CURSOR.test(b.version) || !Array.isArray(b.items) || b.items.length > 2000) return { kind: 'invalid_response' };
+    /** @type {CatalogueItem[]} */ const items = [];
+    for (const it of b.items) {
+      if (!isObject(it) || typeof it.id !== 'string' || !UUID.test(it.id) || typeof it.name !== 'string' || it.name.trim() === '' || it.name.length > 200
+          || (it.unit !== null && (typeof it.unit !== 'string' || it.unit.length > 30)) || typeof it.default_price_kobo !== 'string' || !/^[0-9]{1,13}$/.test(it.default_price_kobo)) return { kind: 'invalid_response' };
+      items.push({ id: it.id, name: it.name, unit: it.unit, default_price_kobo: it.default_price_kobo });
+    }
+    return { kind: 'catalogue', version: b.version, items };
+  }
+
+  return { requestLease, prepareIntent, sendIntent, pull, catalogue };
 }
 
 /** @param {unknown} v @returns {v is Record<string, unknown>} */
