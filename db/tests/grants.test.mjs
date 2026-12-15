@@ -58,7 +58,7 @@ const fnRows = async () => q(`
   select p.oid::regprocedure::text as fn, p.proname as name, p.prosecdef as definer, p.proargnames as args,
          has_function_privilege('anon', p.oid, 'execute') as anon, has_function_privilege('authenticated', p.oid, 'execute') as auth,
          has_function_privilege('render_worker', p.oid, 'execute') as render_worker, has_function_privilege('sync_service', p.oid, 'execute') as sync_service, has_function_privilege('service_role', p.oid, 'execute') as service_role,
-         has_function_privilege('email_worker', p.oid, 'execute') as email_worker
+         has_function_privilege('email_worker', p.oid, 'execute') as email_worker, has_function_privilege('log_shipper', p.oid, 'execute') as log_shipper
   from pg_proc p join pg_namespace n on n.oid = p.pronamespace
   where n.nspname = 'public' and p.prorettype <> 'trigger'::regtype and p.prokind = 'f'
   order by 1`);
@@ -70,7 +70,7 @@ await t('G1 anonymous visitors can run no function at all: every public entry po
   assert.deepEqual(names(rows, 'anon'), []);
 });
 
-await t('G2 signed-in people can run exactly these 94 functions: Owner and Staff actions, reads, Developer-only functions that check for a platform admin, and pure helpers', async () => {
+await t('G2 signed-in people can run exactly these 95 functions: Owner and Staff actions, reads, Developer-only functions that check for a platform admin, and pure helpers', async () => {
   // Reviewed by hand. Anything not listed (write_audit, role_snapshot, require_fresh_mfa, every worker and _core function) must stay closed.
   // When a migration adds a function that people should be able to call, add it here on purpose; a surprise entry means a forgotten revoke.
   const allowed = [
@@ -107,6 +107,7 @@ await t('G2 signed-in people can run exactly these 94 functions: Owner and Staff
     "issue_credit_note(text,uuid,jsonb,text)",
     "issue_waybill(uuid)",
     "list_catalog_items(boolean)",
+    "list_chain_checks(integer)",
     "list_devices()",
     "list_documents(text,text,text,uuid,date,date,text,boolean,integer,integer)",
     "list_exports(integer)",
@@ -173,7 +174,7 @@ await t('G2 signed-in people can run exactly these 94 functions: Owner and Staff
   const open = names(rows, 'auth');
   assert.deepEqual(open.filter((x) => !allowed.includes(x)), [], 'open to signed-in people but not on the list');
   assert.deepEqual(allowed.filter((x) => !open.includes(x)), [], 'on the list but not open');
-  assert.equal(open.length, 94);
+  assert.equal(open.length, 95);
   for (const closed of ['write_audit', 'role_snapshot', 'require_fresh_mfa']) {
     assert.ok(rows.some((r) => r.name === closed), `${closed} should exist`);
     assert.ok(!rows.some((r) => r.name === closed && (r.auth || r.anon)), `${closed} is open`);
@@ -188,7 +189,8 @@ await t('G3 each service role can run exactly its own functions, and none of the
     sync_service: ['sync_apply_intent(uuid,text,text,text,jsonb,timestamp with time zone)', 'sync_device_key(uuid)', 'sync_lease_claims(uuid)', 'sync_note_bad_signature(uuid,text)', 'sync_pull(uuid,text)', 'sync_catalogue(uuid)'],
     service_role: ['record_share_view(text,text)', 'resolve_share_link(text,text)', 'share_preview(text,text)'],      // the share edge function
     email_worker: ['email_claim_batch(integer)', 'email_mark_failed(bigint,integer,text)', 'email_mark_sent(bigint,integer,text)',
-      'queue_owner_alert_emails()', 'queue_subscription_reminders()'],
+      'queue_owner_alert_emails()', 'queue_subscription_reminders()', 'run_weekly_chain_check()'],
+    log_shipper: ['log_ship_batch(bigint,bigint,integer)'],
   };
   for (const [role, list] of Object.entries(expected)) {
     assert.deepEqual(names(rows, role).sort(), [...list].sort(), `${role} surface`);
