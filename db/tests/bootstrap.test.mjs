@@ -31,8 +31,8 @@ await t('B1 the README has exactly one SQL block, with both placeholders, and me
   }
   const pkg = JSON.parse(fs.readFileSync(new URL('package.json', root), 'utf8'));
   for (const f of fs.readdirSync(new URL('db/tests/', root)).filter((x) => x.endsWith('.test.mjs'))) assert.ok(pkg.scripts['test:sql'].includes(f), `package.json test:sql does not run ${f}`);
-  assert.match(readme, /0000.*to.*`?0027`?/);                                                                         // the stated range matches the last migration
-  assert.equal(fs.readdirSync(new URL('db/migrations/', root)).sort().at(-1).slice(0, 4), '0027');
+  assert.match(readme, /0000.*to.*`?0028`?/);                                                                         // the stated range matches the last migration
+  assert.equal(fs.readdirSync(new URL('db/migrations/', root)).sort().at(-1).slice(0, 4), '0028');
 });
 
 await db.exec(`
@@ -75,9 +75,9 @@ await t('B3 from the bootstrapped state: access mode is full, the Owner can set 
   assert.equal((await q('select count(*)::int as n from render_jobs'))[0].n, 1);                                      // the PDF is queued for the worker
 });
 
-await t('B4 the two service roles exist without a login, and the first Owner-only rules hold', async () => {
-  const roles = await q("select rolname, rolcanlogin from pg_roles where rolname in ('email_worker', 'render_worker', 'sync_service') order by rolname");
-  assert.deepEqual(roles.map((r) => [r.rolname, r.rolcanlogin]), [['email_worker', false], ['render_worker', false], ['sync_service', false]]);
+await t('B4 the service roles exist without a login, and the first Owner-only rules hold', async () => {
+  const roles = await q("select rolname, rolcanlogin from pg_roles where rolname in ('email_worker', 'log_shipper', 'render_worker', 'sync_service') order by rolname");
+  assert.deepEqual(roles.map((r) => [r.rolname, r.rolcanlogin]), [['email_worker', false], ['log_shipper', false], ['render_worker', false], ['sync_service', false]]);
   assert.equal((await q("select count(*)::int as n from pg_roles where rolname in ('anon', 'authenticated') and rolcanlogin")) [0].n, 0);
 });
 
