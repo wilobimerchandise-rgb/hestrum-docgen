@@ -70,7 +70,7 @@ await t('G1 anonymous visitors can run no function at all: every public entry po
   assert.deepEqual(names(rows, 'anon'), []);
 });
 
-await t('G2 signed-in people can run exactly these 95 functions: Owner and Staff actions, reads, Developer-only functions that check for a platform admin, and pure helpers', async () => {
+await t('G2 signed-in people can run exactly these 100 functions: Owner and Staff actions, reads, Developer-only functions that check for a platform admin, and pure helpers', async () => {
   // Reviewed by hand. Anything not listed (write_audit, role_snapshot, require_fresh_mfa, every worker and _core function) must stay closed.
   // When a migration adds a function that people should be able to call, add it here on purpose; a surprise entry means a forgotten revoke.
   const allowed = [
@@ -100,6 +100,7 @@ await t('G2 signed-in people can run exactly these 95 functions: Owner and Staff
     "export_csv(text)",
     "fresh_mfa(integer)",
     "get_settings()",
+    "get_signature_settings()",
     "has_capability(text)",
     "invoice_payment_status(uuid)",
     "is_full_access()",
@@ -126,6 +127,7 @@ await t('G2 signed-in people can run exactly these 95 functions: Owner and Staff
     "money_max_qty_milli()",
     "money_parse(text)",
     "pause_access(text,text,text)",
+    "prepare_signature_upload()",
     "preview_customer_import(jsonb)",
     "preview_status(bigint)",
     "preview_storage_path(bigint)",
@@ -133,6 +135,7 @@ await t('G2 signed-in people can run exactly these 95 functions: Owner and Staff
     "record_payment(text,uuid,text,text,date,text,text)",
     "record_wht_credit_note(uuid,text,date)",
     "register_device(text,text)",
+    "remove_signature()",
     "renew_subscription(text,bigint,text,text)",
     "request_bank_change(text,text,text)",
     "request_pdf_export()",
@@ -153,11 +156,13 @@ await t('G2 signed-in people can run exactly these 95 functions: Owner and Staff
     "save_draft(uuid,jsonb)",
     "save_prefixes(jsonb)",
     "save_role(uuid,text,jsonb)",
+    "save_signature(uuid)",
     "save_waybill_draft(uuid,jsonb)",
     "search_customers(text,integer,integer)",
     "set_annual_price(timestamp with time zone,bigint,text,text)",
     "set_catalog_item_archived(uuid,boolean)",
     "set_receipt_stamp_always_paid(boolean)",
+    "set_signature_toggles(boolean,boolean)",
     "set_short_pay_cap(bigint)",
     "set_vat(boolean,integer)",
     "start_subscription(integer,text,text)",
@@ -174,7 +179,7 @@ await t('G2 signed-in people can run exactly these 95 functions: Owner and Staff
   const open = names(rows, 'auth');
   assert.deepEqual(open.filter((x) => !allowed.includes(x)), [], 'open to signed-in people but not on the list');
   assert.deepEqual(allowed.filter((x) => !open.includes(x)), [], 'on the list but not open');
-  assert.equal(open.length, 95);
+  assert.equal(open.length, 100);
   for (const closed of ['write_audit', 'role_snapshot', 'require_fresh_mfa']) {
     assert.ok(rows.some((r) => r.name === closed), `${closed} should exist`);
     assert.ok(!rows.some((r) => r.name === closed && (r.auth || r.anon)), `${closed} is open`);
@@ -185,7 +190,8 @@ await t('G3 each service role can run exactly its own functions, and none of the
   const rows = await fnRows();
   const expected = {
     render_worker: ['preview_claim_job()', 'preview_complete(bigint,integer,text,integer)', 'preview_fail(bigint,integer,text)', 'preview_sweep()',
-      'render_check_stuck()', 'render_claim_job()', 'render_complete(bigint,integer,text,text,integer,text,text)', 'render_fail(bigint,integer,text)'],
+      'render_check_stuck()', 'render_claim_job()', 'render_complete(bigint,integer,text,text,integer,text,text)', 'render_fail(bigint,integer,text)',
+      'signature_ticket_cleaned(uuid,text,integer,integer)', 'signature_ticket_rejected(uuid,text)', 'signature_ticket_temp_deleted(uuid)', 'signature_worker_queue()'],
     sync_service: ['sync_apply_intent(uuid,text,text,text,jsonb,timestamp with time zone)', 'sync_device_key(uuid)', 'sync_lease_claims(uuid)', 'sync_note_bad_signature(uuid,text)', 'sync_pull(uuid,text)', 'sync_catalogue(uuid)'],
     service_role: ['record_share_view(text,text)', 'resolve_share_link(text,text)', 'share_preview(text,text)'],      // the share edge function
     email_worker: ['email_claim_batch(integer)', 'email_mark_failed(bigint,integer,text)', 'email_mark_sent(bigint,integer,text)',
