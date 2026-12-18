@@ -13,6 +13,7 @@ The staff screens and the other edge functions are not in this repository yet (s
 | `src/render/worker.ts`, `src/render/db.ts`, `src/render/worker.test.ts` | The PDF worker: claims render and preview jobs, has the PDF drawn, checks the result, stores it, and records it through the database. The PDF engine and the file storage are passed in | 7.3, 7.4, 10.5 |
 | `src/render/template.ts`, `src/render/words.ts`, `src/render/template.test.ts` | The document template: turns an issued snapshot or a draft preview payload into the A4 page (HTML) and the page footer for the PDF engine; amount in words | 7.6, 7.9, 11.5, 11.5a |
 | `src/render/engine.ts`, `src/render/engine.test.ts` | The PDF engine: prints the template's page in a locked-down headless Chromium with Inter embedded, and reads the finished PDF back for its page count and text | 7.3, 7.4 |
+| `src/render/signature.ts`, `src/render/signature.test.ts` | Signature cleaning, step 2 of 4 of playbook 11.11: turns a photo of a signature (or a finger drawing) into a transparent black-ink PNG of at most 900 px, with no metadata, using `sharp` (libvips). `cleanSignature(bytes)` first checks the bytes (size, real file type, nothing hidden after the image), then removes the shadow, keeps the ink, drops specks, crops, and refuses with a code: `BLURRY`, `TOO_FAINT`, `BLANK`, `MULTIPLE_MARKS`, `TOO_SMALL` (show the one playbook message for all five) or a safety code. The thresholds are guesses tuned on made-up images only and are NOT frozen: they stay open until real photos are tested. The worker loop that calls it, the storage calls and the screens are not built yet | 11.11 |
 | `src/render/storage.ts`, `src/render/main.ts`, `src/render/main.test.ts` | The program that runs the render worker once and exits: settings from environment variables, connection as `render_worker`, the PDF engine, and file storage on Supabase Storage | 7.3, 7.4, 10.5 |
 | `db/migrations/0000_profiles.sql` | Staff profiles, exactly one active Owner | 10.1 |
 | `db/migrations/0001_subscription.sql` | Annual-only subscription, access mode derived from dates, hidden Developer functions, maintenance log | 9, Appendix B |
@@ -72,7 +73,7 @@ npm test
 ```
 
 `npm test` runs lint, the secret scan, the migration check and their tests, the type checks, the money tests, the email sender tests, the render worker and template tests, the PDF engine and render program tests (real browser), the share page tests and its online and offline smoke runs (real browser), then the SQL tests. It must exit with code 0.
-Single parts: `npm run lint`, `npm run secret-scan`, `npm run migration-check`, `npm run test:ci-tools`, `npm run typecheck`, `npm run test:money`, `npm run test:email`, `npm run test:render`, `npm run test:engine`, `npm run test:sql`. One file: `node db/tests/sync.test.mjs`.
+Single parts: `npm run lint`, `npm run secret-scan`, `npm run migration-check`, `npm run test:ci-tools`, `npm run typecheck`, `npm run test:money`, `npm run test:email`, `npm run test:render`, `npm run test:engine`, `npm run test:signature`, `npm run test:sql`. One file: `node db/tests/sync.test.mjs`.
 
 ## Apply the migrations
 
