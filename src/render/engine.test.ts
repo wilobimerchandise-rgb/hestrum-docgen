@@ -237,7 +237,7 @@ test('E13 an abort stops a long print quickly instead of letting it run to the e
   } finally { await slow.close(); }
 });
 
-test('E14 the page size is A4, and Inter travels inside the page as data: four faces (Latin and Latin Extended, regular and bold) that are real woff2 files', async () => {
+test('E14 the page size is A4, and Inter travels inside the page as data: six faces (Latin, Latin Extended and Vietnamese, regular and bold) that are real woff2 files', async () => {
   const d = await engine.draw(issuedInput(invoice(mkLines(1))), never);
   const task = pdfjs.getDocument({ data: new Uint8Array(d.pdf), useSystemFonts: false, verbosity: 0 });
   try {
@@ -249,11 +249,12 @@ test('E14 the page size is A4, and Inter travels inside the page as data: four f
   // The machine running this test may have Inter installed, so the PDF alone cannot prove the font was embedded: check the page that is sent to the browser.
   const css = interFontCss();
   const faces = [...css.matchAll(/@font-face\{font-family:'Inter';font-style:normal;font-weight:(\d+);src:url\(data:font\/woff2;base64,([A-Za-z0-9+/=]+)\) format\('woff2'\);unicode-range:([^;]+);\}/g)];
-  assert.equal(faces.length, 4);
-  assert.deepEqual(faces.map((f) => f[1]).sort(), ['400', '400', '700', '700']);
+  assert.equal(faces.length, 6);
+  assert.deepEqual(faces.map((f) => f[1]).sort(), ['400', '400', '400', '700', '700', '700']);
   for (const f of faces) assert.equal(Buffer.from(f[2], 'base64').subarray(0, 4).toString('latin1'), 'wOF2');
   const ranges = faces.map((f) => f[3]);
   assert.ok(ranges.some((r) => r.includes('U+0000-00FF')) && ranges.some((r) => r.includes('U+20A0-20AB')), 'the naira sign (U+20A6) must fall inside an embedded range');
+  assert.ok(ranges.some((r) => r.includes('U+1EA0-1EF9')), 'Ọ Ẹ Ụ Ị (U+1ECC, U+1EB8, U+1EE4, U+1ECA) must fall inside an embedded range');
   const out = withFonts('<html><head><title>x</title></head><body>y</body></html>');
   assert.ok(out.includes('<style>@font-face') && out.indexOf('</style></head>') > out.indexOf('<title>'));
   assert.throws(() => withFonts('no head here'), /TEMPLATE_HTML_INVALID/);
