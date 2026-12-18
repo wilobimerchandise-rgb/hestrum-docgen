@@ -47,7 +47,10 @@ The staff screens and the other edge functions are not in this repository yet (s
 | `web/sync/codec.js`, `messages.js`, `device-key.js`, `idb-store.js`, `lease.js`, `client.js`, `sync-client.test.ts`, `idb-store.test.ts` | The phone side of device sync: the non-extractable signing key and where it is kept, the signed texts, the offline lease check and the read-only / wipe rules, and the client that talks to the sync function | 10.6, 12.6 |
 | `web/import/customer-csv.js`, `customer-csv.test.ts` | The browser's CSV reader for the customer import screen (pure text in, rows out; the server judges every row again). Reads RFC 4180 (quotes, doubled quotes, line breaks inside quotes, CRLF/LF/CR, a leading BOM), maps the header (name or customer name, billing_address or address, contact_person or contact, phone, email, notes; `created_at` and other columns are ignored and reported), refuses a whole file whose shape is wrong (missing name or address column, a field twice, a row wider than the header, an unterminated quote, over 1000 rows or 2,000,000 characters), and takes off the ONE apostrophe the export adds before `=`, `+`, `@`, `-`, tab or CR so an exported file reads back. No screen is built yet. | 12.2, T-20 |
 | `db/tests/*.test.mjs` | One SQL test file per migration area; they run every migration in an in-memory Postgres (PGlite). `bootstrap.test.mjs` runs the bootstrap block from this README | Appendix B |
-| `.github/workflows/ci.yml` | Runs `npm test` on every push and pull request | |
+| `.github/workflows/ci.yml` | The CI gates on every push to main and every pull request. Job `gates`: lockfile committed, `npm ci`, `npm audit --audit-level=high`, lint, secret scan, migrations-only-added check. Job `tests`: `npm ci`, install Chromium, `npm test` | |
+| `scripts/lint.mjs`, `scripts/secret-scan.mjs`, `scripts/migration-check.mjs`, `scripts/ci-tools.test.mjs` | The three zero-dependency CI gates and their tests (`npm run lint`, `npm run secret-scan`, `npm run migration-check`, `npm run test:ci-tools`). Lint fails on `var`, `innerHTML`, `console.log`, to-do and fix-me markers and commented-out code in shipped code (test files excluded; four written waivers are listed in `scripts/lint.mjs`). The secret scan fails on private keys, service-role keys, provider tokens, database addresses with passwords, secret-named variables with a value, a committed `.env`, and on the name of the service key anywhere in `web/`, `dist/`, `build/` or `public/`. The migration check fails on a stray, mis-numbered or empty file in `db/migrations`, and, with `--base <ref>`, on any migration that was edited or deleted instead of added | |
+| `web/share/smoke.test.ts` | Playwright smoke run of the share page, including a run where the browser is really offline (`setOffline`) | |
+| `package-lock.json` | Locks every dependency version. CI installs with `npm ci`, which fails if it and `package.json` disagree. Commit it | |
 
 Test files: `subscription`, `roles`, `money_sql`, `issue`, `drafts`, `payments`, `credit_notes`, `waybills`, `settings`, `export`, `sharing`, `render`, `sync`, `sync_invoice`, `sync_contract`, `sync_pull`, `catalogue`, `customer_import`, `chain_anchor`, `preview`, `pdf_path`, `sync_key`, `waybill_list`, `notifications`, `document_list`, `reports`, `grants`, `bootstrap`.
 
@@ -63,12 +66,12 @@ npx playwright install chromium
 ## Run the tests
 
 ```
-npm install
+npm ci
 npm test
 ```
 
-`npm test` runs the type check, the money tests, the email sender tests, the render worker and template tests, the PDF engine and render program tests (real browser), then the SQL tests. It must exit with code 0.
-Single parts: `npm run typecheck`, `npm run test:money`, `npm run test:email`, `npm run test:render`, `npm run test:engine`, `npm run test:sql`. One file: `node db/tests/sync.test.mjs`.
+`npm test` runs lint, the secret scan, the migration check and their tests, the type checks, the money tests, the email sender tests, the render worker and template tests, the PDF engine and render program tests (real browser), the share page tests and its online and offline smoke runs (real browser), then the SQL tests. It must exit with code 0.
+Single parts: `npm run lint`, `npm run secret-scan`, `npm run migration-check`, `npm run test:ci-tools`, `npm run typecheck`, `npm run test:money`, `npm run test:email`, `npm run test:render`, `npm run test:engine`, `npm run test:sql`. One file: `node db/tests/sync.test.mjs`.
 
 ## Apply the migrations
 
@@ -262,7 +265,7 @@ Not built: the local encrypted database, the PIN or biometric unlock, the queue 
 
 ## Not built yet
 
-The mail provider adapter and the entry point that runs `tick` (the playbook names no email provider), the logo, the authorised signature box and the stamp box (playbook 11.11), the CANCELLED watermark (the worker passes only the snapshot, not the status), the ZIP-of-all-PDFs download function and the phone's local database, unlock and queue and the staff screens (React PWA),
+Staging and production deployment (no staging project is defined yet), a Playwright offline run of the app itself (only the share page exists), the mail provider adapter and the entry point that runs `tick` (the playbook names no email provider), the logo, the authorised signature box and the stamp box (playbook 11.11), the CANCELLED watermark (the worker passes only the snapshot, not the status), the ZIP-of-all-PDFs download function and the phone's local database, unlock and queue and the staff screens (React PWA),
 the retention setting, the signature, stamp and logo handling, and the two-connection concurrency test
 (the in-memory database used by the tests has a single connection, so row-locking under real concurrency is untested).
 
