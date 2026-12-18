@@ -8,8 +8,9 @@
 //  * Each document gets its own fresh browser context, closed afterwards, so nothing carries over from one document to the next.
 //  * The Chromium sandbox is on by default. Switch it off only inside a container that cannot run it (chromiumSandbox: false).
 //
-// Inter (regular and bold, Latin and Latin Extended, which holds the naira sign) is embedded from the @fontsource/inter package, so the PDF
-// looks the same on every machine and never depends on a font the host happens to have.
+// Inter (regular and bold; Latin, Latin Extended which holds the naira sign, and Vietnamese which holds the Yoruba and Igbo letters Ọ Ẹ Ụ Ị) is
+// embedded from the @fontsource/inter package, so the PDF looks the same on every machine and never depends on a font the host happens to have.
+// Without the Vietnamese subset those four letters would be drawn in whatever other font the browser found (Playbook 11.11, T-72).
 //
 // The page count and the text come from the finished PDF itself (pdf.js), not from the HTML, so they describe what was really printed.
 
@@ -40,7 +41,7 @@ export function interFontCss(): string {
   const dir = require.resolve('@fontsource/inter/package.json').replace(/package\.json$/, '');
   const ranges = JSON.parse(fs.readFileSync(`${dir}unicode.json`, 'utf8')) as Record<string, unknown>;
   const faces: FontFace[] = [];
-  for (const subset of ['latin', 'latin-ext']) {
+  for (const subset of ['latin', 'latin-ext', 'vietnamese']) {
     const range = ranges[subset];
     if (typeof range !== 'string' || range === '') throw new Error('FONT_RANGE_MISSING');
     for (const weight of [400, 700] as const) faces.push({ weight, file: `${dir}files/inter-${subset}-${weight}-normal.woff2`, range });
