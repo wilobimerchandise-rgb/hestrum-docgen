@@ -1,5 +1,7 @@
 name: ci
 
+# Playbook (operations): lint, typecheck, unit, SQL tests, Playwright smoke including an offline run, secret scan and a migration check on every
+# change. Secrets (section 10): secret scan clean, no service key in client code, lockfile enforced, no high-severity dependency finding.
 on:
   push:
     branches: [main]
@@ -8,14 +10,62 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  test:
+  gates:
+    name: gates (lockfile, audit, lint, secret scan, migrations)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - run: npm install --no-audit --no-fund
-      - run: npm test
+          cache: npm
+      - name: Lockfile is committed
+        run: git ls-files --error-unmatch package-lock.json
+      - name: Install exactly what the lockfile says
+        run: npm ci --no-audit --no-fund
+      - name: Dependency audit (no high or critical finding)
+        run: npm audit --audit-level=high
+      - name: Lint
+        run: npm run lint
+      - name: Secret scan
+        run: npm run secret-scan
+      - name: Migrations are only ever added
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            git fetch --no-tags origin "$BASE_REF"
+            node scripts/migration-check.mjs --base "origin/$BASE_REF"
+          else
+            node scripts/migration-check.mjs --base "$BEFORE_SHA"
+          fi
+
+  test:
+    name: tests (typecheck, unit, SQL, browser smoke incl. offline)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install exactly what the lockfile says
+        run: npm ci --no-audit --no-fund
+      - name: Install the browser the PDF engine and the smoke runs use
+        run: npx playwright install --with-deps chromium
+      - name: Everything (lint, secret scan, migration names, typecheck, unit, SQL, smoke)
+        run: npm test
