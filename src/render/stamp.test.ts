@@ -64,6 +64,12 @@ test('P4 names the font cannot print, empty names and absurd lengths are refused
     const r = fitName(name);
     assert.deepEqual([r.ok, !r.ok && r.code, !r.ok && r.characters], [false, 'UNSUPPORTED_CHARACTERS', chars], name);
   }
+  for (const [name, chars] of [['A\u200bB', ['U+200B']], ['ABC\u00adDEF', ['U+00AD']], ['A\u0001B', ['U+0001']]] as const) {   // invisible characters are refused, never measured as blank
+    const r = fitName(name);
+    assert.deepEqual([r.ok, !r.ok && r.characters], [false, chars], name);
+  }
+  assert.equal(fitName('😀'.repeat(150)).ok === false && (fitName('😀'.repeat(150)) as { code: string }).code, 'UNSUPPORTED_CHARACTERS');   // the 200 limit counts characters, not UTF-16 units
+  assert.equal((fitName('日'.repeat(201)) as { code: string }).code, 'TOO_LONG_INPUT');
   assert.deepEqual(fitName('   ').ok, false);
   const empty = fitName('');
   assert.deepEqual([empty.ok, !empty.ok && empty.code], [false, 'EMPTY']);
