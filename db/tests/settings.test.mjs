@@ -139,9 +139,11 @@ await t('S2 branding: partial update keeps the rest, optional fields clear, name
   await branding({ phone: null, email: '', registration_number: '   ', tin: null, business_name: '  Hestrum Projects Ltd ', address: ' 1 New Road ' });
   const s2 = await S();
   assert.deepEqual([s2.business_name, s2.address, s2.phone, s2.email, s2.registration_number, s2.tin], ['Hestrum Projects Ltd', '1 New Road', null, null, null, null]);
-  // Boundary lengths are accepted.
+  // Boundary lengths are accepted. A 200-character name cannot print on the stamp (D25, migration 0030), so it is only accepted while a short stamp name is set.
+  await q("update signature_settings set stamp_name = 'Hestrum'");                                  // set directly: this test counts audit rows
   await branding({ business_name: 'n'.repeat(200), address: 'a'.repeat(300), phone: 'p'.repeat(30), registration_number: 'r'.repeat(50), tin: 't'.repeat(50), email: `${'x'.repeat(190)}@c.com` });
   assert.equal((await S()).business_name.length, 200);
+  await q("update signature_settings set stamp_name = null");
   await branding({ business_name: 'Hestrum Projects & Services Limited', address: '12 Example Road, Port Harcourt, Rivers State', phone: '+2348030000000',
     registration_number: 'RC 0000000', tin: '00000000-0001', email: null });
   assert.equal((await q("select count(*)::int as n from audit_log where action = 'SETTINGS_BRANDING'"))[0].n, 4);
