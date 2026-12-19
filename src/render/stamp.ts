@@ -14,7 +14,7 @@
 // Measuring is exact, not estimated: the rendering turns kerning, ligatures and contextual alternates OFF (font-kerning, font-feature-settings), so
 // the width of a row is the plain sum of the letters' advance widths, which stamp-font.ts reads from the same Inter Bold that the PDF embeds.
 // stamp.test.ts checks that against a real Chromium.
-import { FONT_NAME, readFontWidths } from './stamp-font.ts';
+import { FONT_NAME, UNPRINTED, readFontWidths } from './stamp-font.ts';
 
 export const STAMP_LAYOUT_VERSION = 'stamp-v1';
 
@@ -34,7 +34,7 @@ export const STATUS_START_PT = 9;
 export const STEP_PT = 0.25;
 export const SEPARATOR = ' • ';
 export const NOT_SET_TEXT = 'BUSINESS NAME NOT SET';
-const MAX_INPUT_CHARS = 200;                                    // anything longer is refused before it is measured
+export const MAX_INPUT_CHARS = 200;                                    // anything longer is refused before it is measured
 
 export const STATUS_TEXTS = ['PAID', 'PART PAID', 'ISSUED'] as const;
 export type StatusText = (typeof STATUS_TEXTS)[number];
@@ -107,12 +107,12 @@ function layoutAt(name: string, sizePt: number): string[] | null {
 
 /** Fits a business name (D25). Never throws: a name that cannot be stamped comes back with the exact reason. */
 export function fitName(raw: string): FitResult {
-  if (raw.length > MAX_INPUT_CHARS) return { ok: false, code: 'TOO_LONG_INPUT', reason: `The name is longer than ${MAX_INPUT_CHARS} characters.` };
+  if (Array.from(raw).length > MAX_INPUT_CHARS) return { ok: false, code: 'TOO_LONG_INPUT', reason: `The name is longer than ${MAX_INPUT_CHARS} characters.` };
   const name = normaliseName(raw);
   if (name === '') return { ok: false, code: 'EMPTY', reason: 'The name is empty.' };
   const m = measure(name, NAME_START_PT);
   if ('missing' in m) {
-    const shown = m.missing.map((c) => (/\p{C}/u.test(c) ? `U+${c.codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0')}` : c));
+    const shown = m.missing.map((c) => (UNPRINTED.test(c) ? `U+${c.codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0')}` : c));
     return { ok: false, code: 'UNSUPPORTED_CHARACTERS', characters: shown, reason: `The stamp font cannot print: ${shown.join(' ')}` };
   }
   for (let q = NAME_START_PT / STEP_PT; q >= NAME_FLOOR_PT / STEP_PT; q--) {          // whole quarter points, so no rounding drift
