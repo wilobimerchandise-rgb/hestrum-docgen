@@ -91,6 +91,9 @@ function readCmap(cmap: Buffer): Map<number, number> {
 
 let cached: FontWidths | null = null;
 
+// Characters that have no visible shape: refused on a stamp, and shown as U+XXXX in a refusal. The database uses exactly the same set.
+export const UNPRINTED = /[\u0000-\u001f\u007f-\u009f\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff]/u;
+
 export function readFontWidths(): FontWidths {
   if (cached !== null) return cached;
   const pkgJson = require.resolve('@fontsource/inter/package.json');
@@ -110,6 +113,7 @@ export function readFontWidths(): FontWidths {
     const glyphAdvance = (g: number): number => hmtx.readUInt16BE(Math.min(g, metrics - 1) * 4);
     for (const [c, g] of readCmap(cmapTable)) {
       if (g === 0) continue;                                   // glyph 0 is the "missing" box: the character is NOT in the font
+      if (UNPRINTED.test(String.fromCodePoint(c))) continue;   // controls and invisible format characters are never printed on a stamp, even if the font has a blank glyph for them
       if (!advance.has(c)) advance.set(c, glyphAdvance(g));
     }
   }
