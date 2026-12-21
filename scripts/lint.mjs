@@ -22,6 +22,7 @@ export const RULES = ['VAR', 'INNER_HTML', 'CONSOLE_LOG', MARK_A, MARK_B, 'COMME
 export const ALLOW = [
   { file: 'supabase/functions/share/index.ts', rule: 'CONSOLE_LOG', reason: 'The edge runtime collects stdout as its log stream; this one line is the structured JSON logger.' },
   { file: 'supabase/functions/pdf-link/index.ts', rule: 'CONSOLE_LOG', reason: 'The edge runtime collects stdout as its log stream; this one line is the structured JSON logger.' },
+  { file: 'supabase/functions/signature-upload/index.ts', rule: 'CONSOLE_LOG', reason: 'The edge runtime collects stdout as its log stream; this one line is the structured JSON logger.' },
   { file: 'supabase/functions/sync/index.ts', rule: 'CONSOLE_LOG', reason: 'The edge runtime collects stdout as its log stream; this one line is the structured JSON logger.' },
   { file: 'scripts/make-lease-key.mjs', rule: 'CONSOLE_LOG', reason: 'A command-line tool whose only job is to print the new key pair for the operator to copy into the secrets manager.' },
 ];
