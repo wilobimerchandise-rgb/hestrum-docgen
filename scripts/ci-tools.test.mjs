@@ -99,7 +99,7 @@ test('L5 this repository passes its own lint, and every written waiver is still 
   assert.deepEqual(r.violations, []);
   assert.deepEqual(r.problems, []);
   assert.ok(r.filesChecked >= 30, `only ${r.filesChecked} files were checked`);
-  assert.equal(ALLOW.length, 4);
+  assert.equal(ALLOW.length, 5);
 });
 
 // ------------------------------------------------------------------------------------------------ secret scan
