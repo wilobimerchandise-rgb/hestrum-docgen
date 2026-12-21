@@ -154,7 +154,7 @@ test('E9 with the real worker: the stored file is the PDF that was drawn, and th
   };
   const log: string[] = [];
   const res = await run({ store, engine, logger: { info: (e) => { log.push(e); }, error: (e) => { log.push(`ERR ${e}`); } },
-    storage: { put: async (p, b) => { if (stored.has(p)) throw new Error('EXISTS'); stored.set(p, b); }, remove: async () => undefined } });
+    storage: { put: async (p, b) => { if (stored.has(p)) throw new Error('EXISTS'); stored.set(p, b); }, remove: async () => undefined, getSignature: async () => null } });
   assert.equal(res.ok, true, JSON.stringify(res));
   assert.equal(res.rendered, 1);
   assert.equal(completed.length, 1);
