@@ -40,13 +40,16 @@ export type Drawing = { pdf: Uint8Array; pageCount: number; text: string };
 
 export interface Engine {
   // kind 'issued' draws the snapshot as the real document. kind 'preview' draws a draft payload with the DRAFT watermark and no number.
-  draw(input: { kind: 'issued' | 'preview'; documentType: string; data: Record<string, unknown> }, signal: AbortSignal): Promise<Drawing>;
+  // `assets.signaturePng` is the authorised signature the worker fetched and checked against the hash in the snapshot.
+  draw(input: { kind: 'issued' | 'preview'; documentType: string; data: Record<string, unknown>; assets?: { signaturePng?: Uint8Array } }, signal: AbortSignal): Promise<Drawing>;
 }
 
 export interface Storage {
   // Must refuse to overwrite an existing file (reject if the path exists).
   put(path: string, bytes: Uint8Array, contentType: 'application/pdf'): Promise<void>;
   remove(paths: string[]): Promise<void>;
+  // The cleaned signature picture `signatures/<sha256>.png`, or null if there is no such file. Refuses a file over maxBytes (SIGNATURE_ASSET_TOO_LARGE).
+  getSignature(sha256: string, maxBytes: number): Promise<Uint8Array | null>;
 }
 
 export interface Logger {
@@ -59,6 +62,7 @@ export type Deps = { store: Store; engine: Engine; storage: Storage; logger: Log
 export const JOB_TIMEOUT_MS = 90_000;
 export const MAX_PDF_BYTES = 15 * 1024 * 1024;
 export const MAX_PAGES = 200;
+export const MAX_SIGNATURE_BYTES = 2 * 1024 * 1024;   // the cleaner makes PNGs of at most 900 px; this is far above any real one
 export const LEASE_MARGIN_MS = 5_000;
 export const MAX_JOBS_PER_RUN = 20;
 const MAX_ERROR_LENGTH = 300;
@@ -111,6 +115,20 @@ async function removeQuietly(deps: Deps, paths: string[], event: string, ctx: Re
   return false;
 }
 
+// The signature picture is needed only when the snapshot says it is shown. The bytes must hash to exactly the value frozen at issue: a file that
+// is missing, too large or different fails the job (retried by the database's ladder, then alerted); it is never drawn from anything else.
+export async function signatureFor(storage: Storage, snapshot: Record<string, unknown>): Promise<Uint8Array | undefined> {
+  const a = snapshot.authorisation;
+  if (typeof a !== 'object' || a === null || Array.isArray(a)) return undefined;
+  const { show_signature: show, signature_sha256: hash } = a as Record<string, unknown>;
+  if (show !== true || hash === null) return undefined;          // switched off, or none uploaded: the dotted line prints with no picture
+  if (typeof hash !== 'string' || !/^[0-9a-f]{64}$/.test(hash)) throw new Error('SIGNATURE_ASSET_INVALID');
+  const bytes = await storage.getSignature(hash, MAX_SIGNATURE_BYTES);
+  if (bytes === null) throw new Error('SIGNATURE_ASSET_MISSING');
+  if (sha256(bytes) !== hash) throw new Error('SIGNATURE_ASSET_INVALID');
+  return bytes;
+}
+
 export type JobOutcome = 'done' | 'retry' | 'failed' | 'lease_lost' | 'unrecorded';
 
 export async function processRender(deps: Deps, job: RenderJob): Promise<JobOutcome> {
@@ -130,8 +148,10 @@ export async function processRender(deps: Deps, job: RenderJob): Promise<JobOutc
     }
   };
   let drawing: Drawing;
+  let signaturePng: Uint8Array | undefined;
+  try { signaturePng = await signatureFor(storage, job.snapshot); } catch (e) { return fail(cleanError(e)); }
   try {
-    drawing = await drawWithTimeout(engine, { kind: 'issued', documentType: job.document.type, data: job.snapshot }, timeoutMs);
+    drawing = await drawWithTimeout(engine, { kind: 'issued', documentType: job.document.type, data: job.snapshot, ...(signaturePng ? { assets: { signaturePng } } : {}) }, timeoutMs);
     checkDrawing(drawing);
   } catch (e) { return fail(cleanError(e)); }
 
