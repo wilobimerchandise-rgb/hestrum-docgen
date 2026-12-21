@@ -67,5 +67,7 @@ jobs:
         run: npm ci --no-audit --no-fund
       - name: Install the browser the PDF engine and the smoke runs use
         run: npx playwright install --with-deps chromium
+      - name: Install poppler (pdftoppm), which the authorisation layout tests use to measure what was printed
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends poppler-utils
       - name: Everything (lint, secret scan, migration names, typecheck, unit, SQL, smoke)
         run: npm test
