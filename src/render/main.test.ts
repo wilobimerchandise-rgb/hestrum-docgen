@@ -376,3 +376,44 @@ test('P4 exit codes: the database failing mid-run is 3, a run past its deadline 
     assert.ok(log.events.includes('ERR ORPHAN_FILES'), log.events.join());
   } finally { await s2.stop(); }
 });
+
+// ---------------------------------------------------------------- reading a signature picture
+const PNG_BYTES = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 9, 8, 7, 6]);
+const H64 = sha(PNG_BYTES);
+
+test('S10 getSignature reads signatures/<hash>.png with the bearer token and returns the bytes; a missing file is null', async () => {
+  const files = new Map<string, Buffer>([[`docs/signatures/${H64}.png`, PNG_BYTES]]);
+  const server = http.createServer((req, res) => {
+    const m = /^\/storage\/v1\/object\/docs\/(signatures\/[0-9a-f]{64}\.png)$/.exec(req.url ?? '');
+    const f = m ? files.get(`docs/${m[1]}`) : undefined;
+    if (req.method === 'GET' && f && req.headers.authorization === `Bearer ${TOKEN}` && req.headers.apikey === TOKEN) { res.setHeader('content-type', 'image/png'); res.end(f); return; }
+    res.statusCode = m && req.method === 'GET' ? 400 : 404; res.end(JSON.stringify({ statusCode: '404', error: 'not_found' }));
+  });
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+  const url = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  try {
+    const st = supabaseStorage({ url, token: TOKEN, bucket: 'docs' });
+    assert.deepEqual(new Uint8Array((await st.getSignature(H64, 1000))!), new Uint8Array(PNG_BYTES));
+    assert.equal(await st.getSignature('b'.repeat(64), 1000), null);                                  // Supabase says 400 with statusCode 404 for a missing object
+    await assert.rejects(() => st.getSignature(H64, 5), /SIGNATURE_ASSET_TOO_LARGE/);                   // over the limit: refused, never half read
+    for (const bad of ['', 'A'.repeat(64), 'a'.repeat(63), `${H64}/../x`, `${H64}.png`]) await assert.rejects(() => st.getSignature(bad, 1000), /STORAGE_PATH_INVALID/, bad);
+    await assert.rejects(() => st.getSignature(H64, 0), /STORAGE_PATH_INVALID/);
+    const wrongToken = supabaseStorage({ url, token: 'other-token-0123456789', bucket: 'docs' });
+    assert.equal(await wrongToken.getSignature(H64, 1000), null);                                      // the server answers as for a missing file; the worker then fails the job
+  } finally { server.closeAllConnections(); await new Promise<void>((r) => server.close(() => r())); }
+});
+
+test('S11 getSignature: a server error or a dead address is an error, never "missing"; a stream longer than it said is cut at the limit', async () => {
+  const boom = http.createServer((_q, res) => { res.statusCode = 500; res.end('x'); });
+  await new Promise<void>((r) => boom.listen(0, '127.0.0.1', r));
+  const big = http.createServer((_q, res) => { res.write(Buffer.alloc(600)); res.end(Buffer.alloc(600)); });
+  await new Promise<void>((r) => big.listen(0, '127.0.0.1', r));
+  const at = (srv: http.Server) => `http://127.0.0.1:${(srv.address() as { port: number }).port}`;
+  try {
+    await assert.rejects(() => supabaseStorage({ url: at(boom), token: TOKEN, bucket: 'docs' }).getSignature(H64, 1000), /STORAGE_READ_FAILED status 500/);
+    await assert.rejects(() => supabaseStorage({ url: at(big), token: TOKEN, bucket: 'docs' }).getSignature(H64, 1000), /SIGNATURE_ASSET_TOO_LARGE/);
+    await assert.rejects(() => supabaseStorage({ url: 'http://127.0.0.1:1', token: TOKEN, bucket: 'docs' }).getSignature(H64, 1000), /STORAGE_READ_FAILED network/);
+  } finally {
+    for (const srv of [boom, big]) { srv.closeAllConnections(); await new Promise<void>((r) => srv.close(() => r())); }
+  }
+});
