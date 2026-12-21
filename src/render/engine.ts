@@ -20,13 +20,13 @@ import { chromium } from 'playwright';
 import type { Browser } from 'playwright';
 import * as pdfjs from 'pdfjs-dist/legacy/build/pdf.mjs';
 import { renderPage } from './template.ts';
-import type { Page, Theme } from './template.ts';
+import type { Page, RenderInput, Theme } from './template.ts';
 import type { Drawing, Engine } from './worker.ts';
 
 export type EngineOptions = {
   theme: Theme;
   chromiumSandbox?: boolean;                         // default true
-  build?: (input: { kind: 'issued' | 'preview'; documentType: string; data: Record<string, unknown> }, theme: Theme) => Page;   // for tests
+  build?: (input: RenderInput, theme: Theme) => Page;   // for tests
 };
 
 export interface PdfEngine extends Engine { close(): Promise<void> }
@@ -90,7 +90,7 @@ export function createPdfEngine(opts: EngineOptions): PdfEngine {
     return browser;
   };
 
-  async function draw(input: { kind: 'issued' | 'preview'; documentType: string; data: Record<string, unknown> }, signal: AbortSignal): Promise<Drawing> {
+  async function draw(input: RenderInput, signal: AbortSignal): Promise<Drawing> {
     if (signal.aborted) throw new Error('DRAW_ABORTED');
     const page = build(input, opts.theme);                      // refuses bad data before a browser is ever started
     const b = await launch();
