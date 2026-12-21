@@ -42,6 +42,7 @@ function fakeStorage(over: Partial<Storage> = {}) {
   const storage: Storage = {
     put: async (path, bytes) => { if (files.has(path)) throw new Error('ALREADY_EXISTS'); files.set(path, bytes); },
     remove: async (paths) => { removed.push([...paths]); for (const p of paths) files.delete(p); },
+    getSignature: async () => null,
     ...over,
   };
   return { storage, files, removed };
@@ -623,4 +624,51 @@ test('I12 with nothing queued the run is a quiet success', async () => {
   const r = await run(deps);
   assert.deepEqual([r.ok, r.rendered, r.previews, r.retried, r.failed, r.leaseLost, r.stuckAlerts, r.swept, e.calls.length, st.files.size], [true, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
   assert.equal(events.at(-1)?.event, 'run_done');
+});
+
+// ---------------------------------------------------------------- the signature picture (11.11 step 4)
+const SIG_PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4, 5, 6, 7, 8]);
+const SIG_SHA = createHash('sha256').update(SIG_PNG).digest('hex');                                  // computed here, not by the worker
+const authJob = (a: Record<string, unknown>) => renderJob({ snapshot: { customer: { name: 'X' }, authorisation: a } });
+const authFields = (over: Record<string, unknown> = {}) => ({ signature_sha256: SIG_SHA, show_signature: true, show_stamp: true, owner_name: 'O', stamp: null, ...over });
+
+test('G1 a snapshot that shows its signature: the worker fetches signatures/<hash>.png, checks the bytes hash to exactly that value, and hands the picture to the engine', async () => {
+  const s = fakeStore(); const e = fakeEngine(); const asked: [string, number][] = [];
+  const st = fakeStorage({ getSignature: async (h, max) => { asked.push([h, max]); return SIG_PNG; } });
+  assert.equal(await processRender(mk(s.store, e.engine, st.storage).deps, authJob(authFields())), 'done');
+  assert.deepEqual(asked, [[SIG_SHA, 2 * 1024 * 1024]]);
+  assert.deepEqual(e.calls[0].assets, { signaturePng: SIG_PNG });
+  assert.equal(s.calls.complete.length, 1);
+});
+
+test('G2 no picture is fetched when none is needed: old snapshots, the switch off, or no signature on file', async () => {
+  for (const snapshot of [{ customer: { name: 'X' } }, { authorisation: authFields({ show_signature: false }) }, { authorisation: authFields({ signature_sha256: null }) }]) {
+    const s = fakeStore(); const e = fakeEngine(); let asked = 0;
+    const st = fakeStorage({ getSignature: async () => { asked++; return SIG_PNG; } });
+    assert.equal(await processRender(mk(s.store, e.engine, st.storage).deps, renderJob({ snapshot })), 'done');
+    assert.equal(asked, 0); assert.equal(e.calls[0].assets, undefined);
+  }
+});
+
+test('G3 a missing, altered or malformed picture fails the job (retried by the ladder): nothing is drawn or stored, and the error names the reason', async () => {
+  const cases: [string, Partial<Storage>, Record<string, unknown>, RegExp][] = [
+    ['missing', { getSignature: async () => null }, authFields(), /SIGNATURE_ASSET_MISSING/],
+    ['altered', { getSignature: async () => new Uint8Array([...SIG_PNG, 9]) }, authFields(), /SIGNATURE_ASSET_INVALID/],
+    ['bad hash in the snapshot', { getSignature: async () => SIG_PNG }, authFields({ signature_sha256: 'XYZ' }), /SIGNATURE_ASSET_INVALID/],
+    ['storage down', { getSignature: async () => { throw new Error('STORAGE_READ_FAILED network'); } }, authFields(), /STORAGE_READ_FAILED/],
+    ['too large', { getSignature: async () => { throw new Error('SIGNATURE_ASSET_TOO_LARGE'); } }, authFields(), /SIGNATURE_ASSET_TOO_LARGE/],
+  ];
+  for (const [name, over, a, want] of cases) {
+    const s = fakeStore(); const e = fakeEngine(); const st = fakeStorage(over);
+    assert.equal(await processRender(mk(s.store, e.engine, st.storage).deps, authJob(a)), 'retry', name);
+    assert.equal(e.calls.length, 0, name); assert.equal(st.files.size, 0, name); assert.equal(s.calls.complete.length, 0, name);
+    assert.match(s.calls.fail[0][2], want, name);
+  }
+});
+
+test('G4 previews never fetch a signature: a draft shows empty boxes', async () => {
+  const s = fakeStore(); const e = fakeEngine(async () => drawingOf('DRAFT', 1)); let asked = 0;
+  const st = fakeStorage({ getSignature: async () => { asked++; return SIG_PNG; } });
+  assert.equal(await processPreview(mk(s.store, e.engine, st.storage).deps, previewJob()), 'done');
+  assert.equal(asked, 0); assert.equal(e.calls[0].assets, undefined);
 });
