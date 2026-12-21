@@ -10,10 +10,12 @@
 //  * Every item table and totals block is a fully bordered grid with collapsed borders, a repeating header and rows that never split.
 //  * The waybill carries no money anywhere.
 //
-// Not drawn yet, because the playbook text for them (section 11.11) is not in this repository: the logo, the authorised signature box,
-// the stamp box. The brand colours and the credit line text are passed in; the playbook gives neither a value.
+// The authorisation block (Playbook 11.11 step 4) is drawn only from the snapshot's `authorisation` key and the signature file the worker
+// checked. A snapshot from before that key existed prints exactly as it always did. A draft preview shows two empty outlined boxes.
+// Not drawn yet: the logo. The brand colours and the credit line text are passed in; the playbook gives neither a value.
 
 import { nairaInWords } from './words.ts';
+import { renderStampSvg } from './stamp.ts';
 
 export type Theme = {
   brand: string;            // #RRGGBB: the table header fill
@@ -22,6 +24,10 @@ export type Theme = {
 };
 
 export type Page = { html: string; footer: string };
+
+// Files the page needs besides the snapshot. The signature is a PNG the worker fetched and checked against the hash in the snapshot.
+export type Assets = { signaturePng?: Uint8Array };
+export type RenderInput = { kind: 'issued' | 'preview'; documentType: string; data: Record<string, unknown>; assets?: Assets };
 
 type Obj = Record<string, unknown>;
 
@@ -105,6 +111,22 @@ table.grid tr.total td { font-weight: 700; background: ${t.brandLight}; }
 table.wide { width: 100%; }
 .words { margin: 0 0 4mm; font-weight: 600; }
 .stamp { display: inline-block; border: 3px solid ${t.brand}; color: ${t.brand}; font-weight: 700; font-size: 16pt; padding: 1mm 4mm; letter-spacing: 0.1em; }
+.auth { margin-top: 10mm; }
+.auth-row { display: flex; justify-content: space-between; align-items: flex-end; gap: 6mm; }
+.sig-box { width: 75mm; flex: none; }
+.sig-img { height: 28mm; display: flex; align-items: flex-end; justify-content: center; }
+.sig-img img { display: block; }
+.sig-line { border-top: 1px dotted #111; margin: 0 0 1mm; }
+.stamp-slot { width: 64mm; height: 36mm; flex: none; margin-left: auto; }
+.stamp-slot svg { display: block; }
+.empty-box { border: 1px solid #111; display: flex; align-items: center; justify-content: center; color: #444; font-size: 9pt; text-align: center; }
+.empty-box.sig { width: 75mm; height: 28mm; }
+.empty-box.stp { width: 64mm; height: 36mm; margin-left: auto; }
+.receiver { margin-top: 6mm; }
+.receiver p { margin: 0 0 2mm; }
+table.top { margin-bottom: 0; }
+table.cont { margin-top: -1px; }
+.auth, .auth * { -webkit-print-color-adjust: exact; print-color-adjust: exact; forced-color-adjust: none; }
 .note { white-space: pre-wrap; overflow-wrap: anywhere; }
 .watermark { position: fixed; top: 0; left: 0; width: 100%; height: 100%; z-index: -1; display: flex; align-items: center; justify-content: center; pointer-events: none; }
 .watermark span { font-size: 110pt; font-weight: 700; color: #000; opacity: 0.07; transform: rotate(-35deg); letter-spacing: 0.1em; }
@@ -146,14 +168,26 @@ function grid(rows: { label: string; value: string; total?: boolean }[]): string
 const NAIRA = '₦';
 const money = (k: string) => `${NAIRA}${formatKobo(k)}`;
 
-function itemTable(data: Obj): string {
+// An item table in two parts. For a document with the authorisation block, the LAST row is drawn as a second, header-less table that sits inside the
+// closing part, so the browser keeps the last row, the totals and the block together on one page (a plain "keep with next" on the last row is
+// ignored by Chromium when the closing part cannot stay whole, which let the block land alone). The second table is pulled up 1 px so the two
+// look like one table. Documents without the block (old snapshots) are one plain table, exactly as before.
+type Head = { label: string; cls?: string; width: string }[];
+function splitTable(head: Head, rows: string[][], split: boolean): { main: string; last: string } {
+  if (!split || rows.length < 2) return { main: table(head, rows), last: '' };
+  const cols = head.map((h) => `<col style="width:${h.width}">`).join('');
+  const lastRow = `<tr>${rows[rows.length - 1].map((cell, i) => `<td class="${head[i].cls ?? ''}">${cell}</td>`).join('')}</tr>`;
+  return { main: table(head, rows.slice(0, -1), 'top'), last: `<table class="cont"><colgroup>${cols}</colgroup><tbody>${lastRow}</tbody></table>\n` };
+}
+
+function itemParts(data: Obj, c: Ctx): { main: string; last: string } {
   const rows = arr(data.lines).map((l) => {
     const o = obj(l);
     return [esc(int(o.sn)), esc(str(o.description)), esc(formatQty(str(o.qty_milli))), esc(formatKobo(kobo(o.unit_kobo))), esc(formatKobo(kobo(o.line_total)))];
   });
   if (rows.length === 0) fail();
-  return table([{ label: 'SN', cls: 'c', width: '10mm' }, { label: 'Description', width: 'auto' }, { label: 'Qty', cls: 'r', width: '20mm' },
-    { label: `Unit price (${NAIRA})`, cls: 'r', width: '30mm' }, { label: `Amount (${NAIRA})`, cls: 'r', width: '32mm' }], rows);
+  return splitTable([{ label: 'SN', cls: 'c', width: '10mm' }, { label: 'Description', width: 'auto' }, { label: 'Qty', cls: 'r', width: '20mm' },
+    { label: `Unit price (${NAIRA})`, cls: 'r', width: '30mm' }, { label: `Amount (${NAIRA})`, cls: 'r', width: '32mm' }], rows, authOn(data, c) && !c.preview);
 }
 
 function vatLabel(vat: Obj): string { return `VAT (${formatRate(vat.rate_bp)})`; }
@@ -191,24 +225,93 @@ function termsLine(d: Obj, type: string): string {
   return '';
 }
 
+// ----------------------------------------------------------------------------------------------------- authorisation block
+const SHA = /^[0-9a-f]{64}$/;
+const SIG_MAX_H_MM = 28;                       // never taller than this
+const SIG_BOX_W_MM = 75;                       // never wider than the box
+const SIG_MAX_DPI = 200;                       // never enlarged beyond this many effective dots per inch
+
+type Auth = { sig: string | null; showSig: boolean; showStamp: boolean; owner: string; stamp: unknown };
+
+function parseAuth(v: unknown): Auth {
+  const a = obj(v);
+  if (Object.keys(a).sort().join(',') !== 'owner_name,show_signature,show_stamp,signature_sha256,stamp') fail();
+  const sig = a.signature_sha256;
+  if (sig !== null && !(typeof sig === 'string' && SHA.test(sig))) fail();
+  const showSig = a.show_signature; const showStamp = a.show_stamp;
+  if (typeof showSig !== 'boolean' || typeof showStamp !== 'boolean') return fail();
+  if (showStamp ? !isObj(a.stamp) : a.stamp !== null) fail();
+  return { sig: sig as string | null, showSig, showStamp, owner: optStr(a.owner_name), stamp: a.stamp };
+}
+
+/** Width and height in pixels, read from the PNG header. Anything that is not a PNG is refused. */
+export function pngSize(png: Uint8Array): { w: number; h: number } {
+  const sig = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+  if (png.length < 33 || sig.some((b, i) => png[i] !== b) || String.fromCharCode(png[12], png[13], png[14], png[15]) !== 'IHDR') throw new Error('SIGNATURE_ASSET_INVALID');
+  const dv = new DataView(png.buffer, png.byteOffset, png.byteLength);
+  const w = dv.getUint32(16); const h = dv.getUint32(20);
+  if (w < 1 || h < 1 || w > 20000 || h > 20000) throw new Error('SIGNATURE_ASSET_INVALID');
+  return { w, h };
+}
+
+/** The picture's size in millimetres: at most 28 mm tall, at most the 75 mm box wide, aspect kept, never above 200 effective dpi. */
+export function signatureSizeMm(pxW: number, pxH: number): { w: number; h: number } {
+  let h = Math.min(SIG_MAX_H_MM, (pxH / SIG_MAX_DPI) * 25.4);
+  let w = (h * pxW) / pxH;
+  if (w > SIG_BOX_W_MM) { w = SIG_BOX_W_MM; h = (w * pxH) / pxW; }
+  return { w: Math.round(w * 1000) / 1000, h: Math.round(h * 1000) / 1000 };
+}
+
+function signatureImg(png: Uint8Array | undefined): string {
+  if (png === undefined) throw new Error('SIGNATURE_ASSET_MISSING');
+  const { w, h } = pngSize(png);
+  const mm = signatureSizeMm(w, h);
+  return `<img alt="Authorised signature" width="${w}" height="${h}" style="width:${mm.w}mm;height:${mm.h}mm" src="data:image/png;base64,${Buffer.from(png).toString('base64')}">`;
+}
+
+function authBlock(data: Obj, assets: Assets | undefined, receiver: boolean): string {
+  const a = parseAuth(data.authorisation);
+  const date = formatDate(obj(data.document).issue_date);
+  const img = a.showSig && a.sig !== null ? signatureImg(assets?.signaturePng) : '';
+  const stamp = a.showStamp ? `<div class="stamp-slot">${renderStampSvg(a.stamp)}</div>` : '';
+  const recv = receiver ? '<div class="receiver"><p>Goods received in good condition.</p><p>Name: ______________________ &nbsp; Signature: ______________________ &nbsp; Date: ______________</p></div>' : '';
+  return `<section class="auth keep" aria-label="Authorisation"><div class="auth-row"><div class="sig-box"><div class="sig-img">${img}</div><div class="sig-line"></div>`
+    + `<div class="small">Name: ${esc(a.owner)}</div><div class="small">Date: ${esc(date)}</div></div>${stamp}</div>${recv}</section>`;
+}
+
+function emptyBlock(): string {
+  return '<section class="auth keep" aria-label="Authorisation"><div class="auth-row"><div class="empty-box sig">Added when issued</div><div class="empty-box stp">Added when issued</div></div></section>';
+}
+
+type Ctx = { preview: boolean; assets?: Assets };
+const authOn = (data: Obj, c: Ctx): boolean => c.preview || data.authorisation !== undefined;
+
+/** The closing part of a document. Old snapshots (no authorisation key) keep their old closing exactly; new ones get the kept-whole block. */
+function closing(data: Obj, c: Ctx, tail: string, legacy: string, receiver = false): string {
+  if (!authOn(data, c)) return `${tail}${legacy}`;
+  return `<div class="closing keep">${tail}${c.preview ? emptyBlock() : authBlock(data, c.assets, receiver)}</div>`;
+}
+
 function wordsBlock(total: string): string { return `<p class="words keep">Amount in words: ${esc(nairaInWords(total))}</p>`; }
 
-function saleDocument(type: 'invoice' | 'quotation', data: Obj, preview: boolean): string {
+function saleDocument(type: 'invoice' | 'quotation', data: Obj, c: Ctx): string {
+  const preview = c.preview;
   const d = obj(data.document); const t = obj(data.totals);
   const label = type === 'invoice' ? 'INVOICE' : 'QUOTATION';
+  const items = itemParts(data, c);
   const number = preview ? '' : esc(str(d.number));
   const refs = [number ? `${label === 'INVOICE' ? 'Invoice' : 'Quotation'} No: <strong>${number}</strong>` : '', preview ? '' : `Issue date: ${esc(formatDate(d.issue_date))}`,
     termsLine(d, type), d.po_reference ? `Reference: ${esc(str(d.po_reference))}` : ''];
   return `${letterhead(data, obj(data.vat).enabled === true)}
 <div class="cols"><div>${title(label, refs)}</div><div>${billTo(obj(data.customer))}</div></div>
-${itemTable(data)}
-${totalsGrid(data, true)}
+${items.main}
+${closing(data, c, `${items.last}${totalsGrid(data, true)}
 ${wordsBlock(kobo(t.total))}
-<div class="cols">${bankBlock(data)}${notes(data) ? `<div>${notes(data)}</div>` : ''}</div>`;
+<div class="cols">${bankBlock(data)}${notes(data) ? `<div>${notes(data)}</div>` : ''}</div>`, '')}`;
 }
 
-function receipt(data: Obj, preview: boolean): string {
-  if (preview) fail();                                    // receipts are never drafts
+function receipt(data: Obj, c: Ctx): string {
+  if (c.preview) fail();                                    // receipts are never drafts
   const d = obj(data.document); const p = obj(data.payment); const t = obj(data.totals);
   const applied = arr(data.applied).map((a) => {
     const o = obj(a);
@@ -226,15 +329,16 @@ function receipt(data: Obj, preview: boolean): string {
 <div class="keep"><h2>Applied to</h2>${table([{ label: 'SN', cls: 'c', width: '10mm' }, { label: 'Invoice', width: 'auto' }, { label: `Invoice total (${NAIRA})`, cls: 'r', width: '28mm' },
     { label: `Earlier (${NAIRA})`, cls: 'r', width: '24mm' }, { label: `Paid now (${NAIRA})`, cls: 'r', width: '24mm' }, { label: `WHT (${NAIRA})`, cls: 'r', width: '20mm' },
     { label: `Balance (${NAIRA})`, cls: 'r', width: '24mm' }], applied)}</div>
-${grid([{ label: 'Paid on this receipt', value: money(kobo(t.paid_on_this_receipt)) }, { label: 'Withholding tax credited', value: money(kobo(t.wht)) },
+${closing(data, c, `${grid([{ label: 'Paid on this receipt', value: money(kobo(t.paid_on_this_receipt)) }, { label: 'Withholding tax credited', value: money(kobo(t.wht)) },
     { label: 'Total settled', value: money(kobo(t.settled)), total: true }])}
-${wordsBlock(kobo(t.paid_on_this_receipt))}
-<div class="keep"><span class="stamp">${esc(stamp)}</span></div>`;
+${wordsBlock(kobo(t.paid_on_this_receipt))}`, `
+<div class="keep"><span class="stamp">${esc(stamp)}</span></div>`)}`;
 }
 
-function creditNote(data: Obj, preview: boolean): string {
-  if (preview) fail();
+function creditNote(data: Obj, c: Ctx): string {
+  if (c.preview) fail();
   const d = obj(data.document); const t = obj(data.totals); const e = obj(data.effect_on_invoice); const vat = obj(data.vat);
+  const items = itemParts(data, c);
   const credit: { label: string; value: string; total?: boolean }[] = [{ label: 'Credit before VAT', value: money(kobo(t.subtotal)) }];
   if (vat.enabled === true) credit.push({ label: vatLabel(vat), value: money(kobo(t.vat)) });
   credit.push({ label: 'Total credit', value: money(kobo(t.total)), total: true });
@@ -242,17 +346,17 @@ function creditNote(data: Obj, preview: boolean): string {
 <div class="cols"><div>${title('CREDIT NOTE', [`Credit Note No: <strong>${esc(str(d.number))}</strong>`, `Date: ${esc(formatDate(d.issue_date))}`,
     `Against invoice: ${esc(str(d.invoice_number))}`])}</div><div>${billTo(obj(data.customer), 'Credited to')}</div></div>
 ${d.reason ? `<div class="keep"><h2>Reason</h2><div class="note">${esc(str(d.reason))}</div></div>` : ''}
-${itemTable(data)}
-${grid(credit)}
+${items.main}
+${closing(data, c, `${items.last}${grid(credit)}
 ${wordsBlock(kobo(t.total))}
 <div class="keep"><h2>Effect on invoice ${esc(str(d.invoice_number))}</h2>${grid([{ label: 'Invoice total', value: money(kobo(e.invoice_total)) },
     { label: 'Earlier credits', value: money(kobo(e.earlier_credits)) }, { label: 'This credit', value: money(kobo(e.this_credit)) },
     { label: 'Net invoice', value: money(kobo(e.net_invoice)) }, { label: 'Paid to date', value: money(kobo(e.paid_to_date)) },
-    { label: 'Balance due', value: money(kobo(e.balance_due)), total: true }])}</div>`;
+    { label: 'Balance due', value: money(kobo(e.balance_due)), total: true }])}</div>`, '')}`;
 }
 
-function waybill(data: Obj, preview: boolean): string {
-  if (preview) fail();
+function waybill(data: Obj, c: Ctx): string {
+  if (c.preview) fail();
   const d = obj(data.document); const to = obj(data.deliver_to); const dv = obj(data.delivery); const t = obj(data.totals);
   const rows = arr(data.lines).map((l) => {
     const o = obj(l);
@@ -262,6 +366,8 @@ function waybill(data: Obj, preview: boolean): string {
   const perUnit = arr(t.quantities).map((q) => { const o = obj(q); return `${formatQty(str(o.qty_milli))} ${str(o.unit)}`; });
   const source = d.source_number ? `${esc(str(d.source_type).replace(/_/g, ' '))} ${esc(str(d.source_number))}` : '';
   const dispatch = obj(data.dispatch);
+  const wbTable = splitTable([{ label: 'SN', cls: 'c', width: '10mm' }, { label: 'Description', width: 'auto' }, { label: 'Qty', cls: 'r', width: '22mm' }, { label: 'Unit', width: '24mm' },
+    { label: 'Remarks', width: '45mm' }], rows, authOn(data, c));
   return `${letterhead(data, false)}
 <div class="cols"><div>${title('WAYBILL', [`Waybill No: <strong>${esc(str(d.number))}</strong>`, `Issue date: ${esc(formatDate(d.issue_date))}`,
     source ? `Linked to: ${source}` : ''])}</div></div>
@@ -271,12 +377,11 @@ function waybill(data: Obj, preview: boolean): string {
 <tr><th scope="row" style="width:35mm">Driver</th><td>${esc(optStr(dv.driver_name))}</td><th scope="row" style="width:35mm">Vehicle number</th><td>${esc(optStr(dv.vehicle_number))}</td></tr>
 <tr><th scope="row">Delivery date</th><td>${dv.date ? esc(formatDate(dv.date)) : ''}</td><th scope="row">Received by</th><td>${esc(optStr(dv.receiver_name))}</td></tr>
 </tbody></table></div>
-${table([{ label: 'SN', cls: 'c', width: '10mm' }, { label: 'Description', width: 'auto' }, { label: 'Qty', cls: 'r', width: '22mm' }, { label: 'Unit', width: '24mm' },
-    { label: 'Remarks', width: '45mm' }], rows)}
-${grid([{ label: 'Total lines', value: int(t.line_count) }, { label: 'Total quantity', value: perUnit.join(', ') }])}
+${wbTable.main}
+${closing(data, c, `${wbTable.last}${grid([{ label: 'Total lines', value: int(t.line_count) }, { label: 'Total quantity', value: perUnit.join(', ') }])}
 ${dispatch.exceeds_source === true ? `<div class="keep"><h2>Dispatch above ordered quantity</h2><div class="note">${esc(optStr(dispatch.reason))}</div></div>` : ''}
-${notes(data)}
-<div class="keep"><p>Goods received in good condition.</p><p>Name: ______________________ &nbsp; Signature: ______________________ &nbsp; Date: ______________</p></div>`;
+${notes(data)}`, `
+<div class="keep"><p>Goods received in good condition.</p><p>Name: ______________________ &nbsp; Signature: ______________________ &nbsp; Date: ______________</p></div>`, true)}`;
 }
 
 function footer(type: string, data: Obj, preview: boolean, theme: Theme): string {
@@ -289,21 +394,22 @@ function footer(type: string, data: Obj, preview: boolean, theme: Theme): string
     + `<span>${esc(left.join(' | '))}</span><span style="white-space:nowrap">Page <span class="pageNumber"></span> of <span class="totalPages"></span></span></div>`;
 }
 
-export function renderPage(input: { kind: 'issued' | 'preview'; documentType: string; data: Record<string, unknown> }, theme: Theme): Page {
+export function renderPage(input: RenderInput, theme: Theme): Page {
   if (!HEX.test(theme.brand) || !HEX.test(theme.brandLight)) fail();
   if (theme.creditText !== null && (typeof theme.creditText !== 'string' || theme.creditText.trim() === '')) fail();
   const preview = input.kind === 'preview';
   const data = obj(input.data);
   if (preview !== (data.preview === true)) fail();      // a preview is drawn only from a preview payload, an issued PDF never from one
   const type = input.documentType;
-  const body = type === 'invoice' || type === 'quotation' ? saleDocument(type, data, preview)
-    : type === 'receipt' ? receipt(data, preview)
-    : type === 'credit_note' ? creditNote(data, preview)
-    : type === 'waybill' ? waybill(data, preview)
+  const c: Ctx = { preview, assets: input.assets };
+  const body = type === 'invoice' || type === 'quotation' ? saleDocument(type, data, c)
+    : type === 'receipt' ? receipt(data, c)
+    : type === 'credit_note' ? creditNote(data, c)
+    : type === 'waybill' ? waybill(data, c)
     : fail();
   const watermark = preview ? '<div class="watermark" aria-hidden="true"><span>DRAFT</span></div>' : '';
   const html = `<!doctype html><html lang="en"><head><meta charset="utf-8">`
     + `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:">`
-    + `<title>${esc(type)}</title><style>${CSS(theme)}</style></head><body>${watermark}${body}</body></html>`;
+    + `<title>${esc(type)}</title><style>${CSS(theme)}</style></head><body${authOn(data, c) ? ' class="auth-on"' : ''}>${watermark}${body}</body></html>`;
   return { html, footer: footer(type, data, preview, theme) };
 }
