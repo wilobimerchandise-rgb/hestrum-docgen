@@ -61,7 +61,7 @@ The staff screens and the other edge functions are not in this repository yet (s
 | `web/share/smoke.test.ts` | Playwright smoke run of the share page, including a run where the browser is really offline (`setOffline`) | |
 | `package-lock.json` | Locks every dependency version. CI installs with `npm ci`, which fails if it and `package.json` disagree. Commit it | |
 
-Test files: `subscription`, `roles`, `money_sql`, `issue`, `drafts`, `payments`, `credit_notes`, `waybills`, `settings`, `export`, `sharing`, `render`, `sync`, `sync_invoice`, `sync_contract`, `sync_pull`, `catalogue`, `customer_import`, `chain_anchor`, `signature`, `signature_ticket`, `stamp_name`, `authorisation`, `preview`, `pdf_path`, `sync_key`, `waybill_list`, `notifications`, `document_list`, `reports`, `grants`, `bootstrap`.
+Test files: `subscription`, `roles`, `money_sql`, `issue`, `drafts`, `payments`, `credit_notes`, `waybills`, `settings`, `export`, `sharing`, `render`, `sync`, `sync_invoice`, `sync_contract`, `sync_pull`, `catalogue`, `customer_import`, `chain_anchor`, `signature`, `signature_ticket`, `waybill_offline`, `evidence_13_2a`, `stamp_name`, `authorisation`, `preview`, `pdf_path`, `sync_key`, `waybill_list`, `notifications`, `document_list`, `reports`, `grants`, `bootstrap`.
 
 ## Requirements
 
@@ -235,6 +235,10 @@ Before going live: open `index.html` and set the three `content` values: the pro
 How a change works: the Owner picks a photo (upload, camera or gallery) or draws; the function gives a ticket and a signed upload address; the photo goes straight to Storage; the render worker cleans it; the page shows a preview made from the cleaned image and "Use this signature" saves it. Every change asks for a fresh authenticator code when the database says the last one is old. ANY refused file shows exactly "Signature not clear, please retake on plain white paper with black pen." with a Retry button, and the saved signature stays. Offline, every control is disabled and the page says "Connect to internet to change signature."; nothing is queued.
 
 Not verified against a hosted project: the exact answers of the sign-in (GoTrue) calls and of the Storage signed-upload call. Anything unexpected is treated as a failure, never as a sign-in or a saved file.
+
+## Evidence for the playbook tests T-54 to T-88 (13.2a)
+
+`db/tests/evidence_13_2a.test.mjs` ties every one of the 35 playbook tests to the real tests that prove it, by file and test title, and fails if a cited test is renamed or removed. It does not run them: the normal run does. 27 are fully evidenced. Eight are partial, and the file says in words what is missing for each: T-55 (the preview is an approximation), T-57 (thresholds wait for real photos), T-64 (device and request ID decision), T-65 (not checked on a hosted Storage project), T-78 and T-88 (print, download and WhatsApp are staff-app flows), T-84 (twenty truly parallel issues need a real Postgres) and T-87 (the phone side of offline waybills needs the staff app). `db/tests/waybill_offline.test.mjs` (6 groups) was added for T-84 and T-87: a retry with the same key returns the same number, twenty queued issues take consecutive numbers, a past delivery date is held as DELIVERY_DATE_BEFORE_ISSUE and the fix then works, an offline delivery before the issue is held, and a revoked capability is refused.
 
 ## The staff PDF link function (`supabase/functions/pdf-link/`)
 
