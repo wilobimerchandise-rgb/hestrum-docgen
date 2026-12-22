@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="robots" content="noindex, nofollow">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' https: blob:; connect-src https:; base-uri 'none'; form-action 'none'">
+  <!-- Set these three to your project, for example https://YOUR-PROJECT.supabase.co , the project's public (publishable/anon) key, and
+       https://YOUR-PROJECT.supabase.co/functions/v1/signature-upload (no trailing slash). The public key is meant to be in a web page. NEVER put the service key here. -->
+  <meta name="hestrum-supabase-url" content="">
+  <meta name="hestrum-anon-key" content="">
+  <meta name="hestrum-signature-function" content="">
+  <title>Signature and stamp</title>
+  <link rel="stylesheet" href="signature.css">
+  <script type="module" src="main.js"></script>
+</head>
+<body>
+  <header class="top"><h1>Signature and stamp</h1><p class="crumb">Settings &rsaquo; Business details</p></header>
+  <main id="app" tabindex="-1" aria-busy="true">
+    <p id="status" class="state" role="status">Loading&hellip;</p>
+    <noscript><p class="state">This page needs JavaScript.</p></noscript>
+
+    <section id="signin" aria-labelledby="signin-h" hidden>
+      <h2 id="signin-h">Sign in</h2>
+      <form id="signin-form">
+        <label for="email">Email</label>
+        <input id="email" name="email" type="email" autocomplete="username" required>
+        <label for="password">Password</label>
+        <input id="password" name="password" type="password" autocomplete="current-password" required>
+        <button class="btn primary" type="submit">Sign in</button>
+        <p id="signin-error" class="error" role="alert" hidden></p>
+      </form>
+    </section>
+
+    <div id="screen" hidden>
+      <p id="offline" class="notice" role="status" hidden></p>
+      <div id="alert" class="alert" role="alert" hidden>
+        <p id="alert-text"></p>
+        <button id="retry" class="btn" type="button" hidden>Retry</button>
+      </div>
+
+      <section aria-labelledby="sig-h">
+        <h2 id="sig-h">Signature</h2>
+        <p id="sig-state" class="hint">Loading&hellip;</p>
+        <div class="row" id="sig-actions">
+          <label class="btn" for="file-upload">Upload PNG or JPG</label>
+          <label class="btn" for="file-camera">Take photo</label>
+          <label class="btn" for="file-gallery">Choose from gallery</label>
+          <button id="draw-open" class="btn" type="button">Draw with finger</button>
+          <button id="remove-open" class="btn danger" type="button">Remove</button>
+        </div>
+        <input id="file-upload" class="sr-only" type="file" accept="image/png,image/jpeg">
+        <input id="file-camera" class="sr-only" type="file" accept="image/png,image/jpeg" capture="environment">
+        <input id="file-gallery" class="sr-only" type="file" accept="image/png,image/jpeg">
+        <p class="hint">Sign on plain white paper with a black pen. One signature for the whole business.</p>
+
+        <div id="working" class="notice" role="status" hidden>
+          <p id="working-text">Checking your signature&hellip;</p>
+          <button id="cancel-working" class="btn" type="button">Cancel</button>
+        </div>
+
+        <div id="preview" hidden>
+          <h3>Preview on a document</h3>
+          <div class="sample-row">
+            <figure class="sample light"><img id="prev-light" alt="Your cleaned signature on a light page" width="300" height="100"><figcaption>Name: ____________ &nbsp; Date: <span id="prev-date"></span></figcaption></figure>
+            <figure class="sample dark"><img id="prev-dark" alt="Your cleaned signature on a dark page" width="300" height="100"><figcaption>Name: ____________ &nbsp; Date: <span id="prev-date-dark"></span></figcaption></figure>
+          </div>
+          <p class="hint">This is a close sample made from your cleaned image. The printed document is drawn the same way from the saved image.</p>
+          <div class="row"><button id="use-sig" class="btn primary" type="button">Use this signature</button><button id="discard-sig" class="btn" type="button">Discard</button></div>
+        </div>
+
+        <div class="switch-row"><input id="show-sig" type="checkbox" role="switch" aria-describedby="show-sig-hint"><label for="show-sig">Show signature on documents</label></div>
+        <p id="show-sig-hint" class="hint">Turns on once you save a signature.</p>
+      </section>
+
+      <section aria-labelledby="stamp-h">
+        <h2 id="stamp-h">Stamp</h2>
+        <p class="hint">The stamp is never uploaded. It is drawn from your Business Name, or from the short name below.</p>
+        <p id="stamp-printed" class="hint"></p>
+        <form id="stamp-form">
+          <label for="stamp-name">Short stamp name (optional)</label>
+          <input id="stamp-name" name="stamp-name" type="text" maxlength="200" autocomplete="off" aria-describedby="stamp-fit">
+          <p id="stamp-fit" class="hint" role="status"></p>
+          <div class="row"><button id="stamp-save" class="btn primary" type="submit">Save stamp name</button><button id="stamp-clear" class="btn" type="button">Use Business Name</button></div>
+        </form>
+        <div class="switch-row"><input id="show-stamp" type="checkbox" role="switch"><label for="show-stamp">Show stamp on documents</label></div>
+      </section>
+    </div>
+  </main>
+
+  <dialog id="draw-dialog" aria-labelledby="draw-h">
+    <h2 id="draw-h">Draw your signature</h2>
+    <canvas id="pad" aria-label="Signature drawing area. Draw with your finger or mouse. You can also upload a photo instead." role="img"></canvas>
+    <div class="row">
+      <button id="pad-undo" class="btn" type="button">Undo</button>
+      <button id="pad-clear" class="btn" type="button">Clear</button>
+      <button id="pad-cancel" class="btn" type="button">Cancel</button>
+      <button id="pad-use" class="btn primary" type="button" disabled>Use drawing</button>
+    </div>
+  </dialog>
+
+  <dialog id="remove-dialog" aria-labelledby="remove-h">
+    <h2 id="remove-h">Remove signature?</h2>
+    <p>Documents you issue from now on will not show a signature. Documents already issued do not change.</p>
+    <div class="row"><button id="remove-cancel" class="btn" type="button">Keep it</button><button id="remove-confirm" class="btn danger" type="button">Remove</button></div>
+  </dialog>
+
+  <dialog id="code-dialog" aria-labelledby="code-h">
+    <form id="code-form">
+      <h2 id="code-h">Confirm it is you</h2>
+      <p>Enter the 6-digit code from your authenticator app.</p>
+      <label for="code">Code</label>
+      <input id="code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required>
+      <p id="code-error" class="error" role="alert" hidden></p>
+      <div class="row"><button id="code-cancel" class="btn" type="button">Cancel</button><button id="code-submit" class="btn primary" type="submit">Confirm</button></div>
+    </form>
+  </dialog>
+</body>
+</html>
