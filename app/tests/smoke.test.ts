@@ -1,0 +1,309 @@
+// Real-Chromium run of the BUILT staff app (dist/app) against a pretend project: every call to the project is answered by this test.
+// Run `npm run build:app` first (npm run test:app does). It checks the menu for each role, the access banners, every list state, offline, sign-in
+// errors, a refused token, layout at three widths, and that nothing is kept in browser storage.
+import { test, after } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
+import path from 'node:path';
+import { chromium } from 'playwright';
+import type { BrowserContext, Page, Route } from 'playwright';
+import { lagosDay } from '../src/lib/fmt.ts';
+
+const DIST = path.resolve(import.meta.dirname, '../../dist/app');
+assert.ok(fs.existsSync(path.join(DIST, 'index.html')), 'dist/app is missing: run npm run build:app first');
+const P = 'https://proj.test';
+const FACTOR = '22222222-2222-4222-8222-222222222222';
+const CHALLENGE = '33333333-3333-4333-8333-333333333333';
+const TOKEN = 'a'.repeat(40);
+const CORS = { 'access-control-allow-origin': '*', 'access-control-allow-headers': '*', 'access-control-allow-methods': 'GET, POST, OPTIONS' };
+const TYPES: Record<string, string> = { '.html': 'text/html; charset=utf-8', '.css': 'text/css', '.js': 'text/javascript' };
+
+const server = http.createServer((req, res) => {
+  const name = (req.url ?? '/').split('?')[0]!.replace(/^\//, '') || 'index.html';
+  const file = path.join(DIST, name);
+  if (!file.startsWith(DIST) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) { res.writeHead(404); res.end(); return; }
+  let body: string | Buffer = fs.readFileSync(file);
+  if (name === 'index.html') {
+    if (!new URL(`http://x${req.url}`).searchParams.has('unset')) body = String(body).replace('name="hestrum-supabase-url" content=""', `name="hestrum-supabase-url" content="${P}"`).replace('name="hestrum-anon-key" content=""', 'name="hestrum-anon-key" content="public-key"');
+  }
+  res.writeHead(200, { 'content-type': TYPES[path.extname(name)] ?? 'application/octet-stream' });
+  res.end(body);
+});
+await new Promise<void>((ok) => server.listen(0, '127.0.0.1', ok));
+const BASE = `http://127.0.0.1:${(server.address() as AddressInfo).port}/index.html`;
+const browser = await chromium.launch({ chromiumSandbox: process.env.ENGINE_TEST_NO_SANDBOX === '1' ? false : true });
+after(async () => { await browser.close(); server.closeAllConnections(); await new Promise<void>((ok) => server.close(() => ok())); });
+
+interface Cloud {
+  owner: boolean; caps: string[]; mode: 'full' | 'read_only' | 'blocked'; bannerShow: boolean; graceEnds: string | null; sessionStatus: number;
+  docs: Array<Record<string, unknown>>; waybills: Array<Record<string, unknown>>; attention: Array<Record<string, unknown>>; alerts: Array<Record<string, unknown>>;
+  listFails: number; listStatus: number; offline: boolean; log: string[]; args: Array<{ fn: string; a: Record<string, unknown> }>;
+}
+const doc = (i: number, over: Record<string, unknown> = {}) => ({ id: `d${i}`, doc_type: 'invoice', number: `INV-2026-${String(i).padStart(4, '0')}`, status: 'issued', customer: { id: 'c', name: `Customer ${i}` },
+  issue_date: '2026-12-01', due_date: '2026-12-15', total: String(150000 * i), balance: String(50000 * i), payment_state: 'partially_paid', overdue: false, po_reference: null, created_by_name: 'Ada', ...over });
+const newCloud = (over: Partial<Cloud> = {}): Cloud => ({ owner: true, caps: ['reports.view'], mode: 'full', bannerShow: false, graceEnds: null, sessionStatus: 200,
+  docs: [doc(1), doc(2, { overdue: true })], waybills: [], attention: [], alerts: [], listFails: 0, listStatus: 400, offline: false, log: [], args: [], ...over });
+
+const json = (route: Route, body: unknown, status = 200) => route.fulfill({ status, headers: { ...CORS, 'content-type': 'application/json' }, body: JSON.stringify(body) });
+const tokenAnswer = () => ({ access_token: TOKEN, refresh_token: 'refresh-1', expires_in: 3600, user: { factors: [{ id: FACTOR, factor_type: 'totp', status: 'verified' }] } });
+
+async function open(c: Cloud, width = 375): Promise<{ ctx: BrowserContext; page: Page }> {
+  const ctx = await browser.newContext({ viewport: { width, height: 800 } });
+  await ctx.route(/^https:\/\/proj\.test\//, async (route) => {
+    const req = route.request(); const p = new URL(req.url()).pathname;
+    if (c.offline) { await route.abort('internetdisconnected'); return; }
+    if (req.method() === 'OPTIONS') { await route.fulfill({ status: 204, headers: CORS }); return; }
+    c.log.push(p);
+    if (p === '/auth/v1/token') { const b = JSON.parse(req.postData() ?? '{}') as { password?: string }; if (b.password === 'wrong') { await json(route, { error: 'invalid_grant' }, 400); return; } await json(route, tokenAnswer()); return; }
+    if (p.endsWith('/challenge')) { await json(route, { id: CHALLENGE }); return; }
+    if (p.endsWith('/verify')) { const b = JSON.parse(req.postData() ?? '{}') as { code?: string }; await (b.code === '123456' ? json(route, tokenAnswer()) : json(route, { msg: 'bad' }, 422)); return; }
+    if (!p.startsWith('/rest/v1/rpc/')) { await route.fulfill({ status: 404, headers: CORS, body: '' }); return; }
+    const fn = p.slice('/rest/v1/rpc/'.length); const a = JSON.parse(req.postData() ?? '{}') as Record<string, unknown>;
+    c.args.push({ fn, a });
+    if (fn === 'get_my_session') {
+      if (c.sessionStatus !== 200) { await json(route, { code: '42501', message: 'CAPABILITY_DENIED' }, c.sessionStatus); return; }
+      await json(route, { user_id: 'u1', full_name: c.owner ? 'Ngozi Eze' : 'Chinedu Eze', is_owner: c.owner, role_name: c.owner ? 'Owner' : 'Staff', mode: c.mode, reason: c.mode === 'full' ? 'ACTIVE' : c.mode === 'read_only' ? 'GRACE' : 'EXPIRED',
+        capabilities: c.caps.map((code) => ({ code, cap_kobo: null })) }); return;
+    }
+    if (fn === 'subscription_banner') {
+      await json(route, { mode: c.mode, reason: c.mode === 'full' ? 'ACTIVE' : 'GRACE', plan: 'annual', ends_on: '2026-12-31', days_left: 9, grace_ends_on: c.graceEnds, show: c.bannerShow || c.mode !== 'full', level: c.mode === 'full' ? 'info' : 'warning' }); return;
+    }
+    if (fn === 'dashboard_summary') { await json(route, { as_of: '2026-12-22', owed: '25000000', owed_invoices: 3, overdue: '1050000', overdue_invoices: 1, awaiting_approval: 2 }); return; }
+    if (fn === 'list_documents' || fn === 'list_waybills') {
+      if (c.listFails > 0) { c.listFails--; await json(route, { code: 'P0001', message: 'LIMIT_INVALID' }, c.listStatus); return; }
+      const all = fn === 'list_documents' ? c.docs : c.waybills; const off = Number(a.p_offset ?? 0); const lim = Number(a.p_limit ?? 20);
+      await json(route, { total: all.length, limit: lim, offset: off, items: all.slice(off, off + lim) }); return;
+    }
+    if (fn === 'list_sync_attention') { await json(route, c.attention); return; }
+    if (fn === 'resolve_sync_intent') { c.attention = c.attention.filter((x) => x.id !== a.p_intent_id); await route.fulfill({ status: 204, headers: CORS }); return; }
+    if (fn === 'list_owner_alerts') { await json(route, { unread: c.alerts.filter((x) => x.read_at === null).length, items: c.alerts }); return; }
+    if (fn === 'mark_all_alerts_read') { c.alerts = c.alerts.map((x) => ({ ...x, read_at: '2026-12-22T10:00:00Z' })); await route.fulfill({ status: 204, headers: CORS }); return; }
+    if (fn === 'mark_alert_read') { c.alerts = c.alerts.map((x) => (x.id === a.p_id ? { ...x, read_at: '2026-12-22T10:00:00Z' } : x)); await route.fulfill({ status: 204, headers: CORS }); return; }
+    await json(route, { message: 'unknown' }, 404);
+  });
+  const page = await ctx.newPage();
+  page.on('pageerror', (e) => { throw e; });
+  await page.goto(BASE);
+  return { ctx, page };
+}
+async function signIn(page: Page, password = 'right') {
+  await page.fill('#email', 'user@example.ng'); await page.fill('#password', password);
+  await page.click('button[type=submit]');
+  if (password === 'right') { await page.waitForSelector('#code'); await page.fill('#code', '123456'); await page.click('button[type=submit]'); await page.waitForSelector('nav[aria-label="Main"], h2:has-text("No access"), h2:has-text("expired"), h2:has-text("Could not open")'); }
+}
+const menu = (page: Page) => page.locator('nav[aria-label="Main"] a').allInnerTexts();
+const text = (page: Page) => page.locator('body').innerText();
+
+test('A1 the Owner signs in with the code, sees all six menu items and the Home numbers in naira', async () => {
+  const c = newCloud(); const { ctx, page } = await open(c);
+  try {
+    await signIn(page);
+    assert.deepEqual(await menu(page), ['Home', 'Documents', 'Waybills', 'Needs attention', 'Alerts', 'Settings']);
+    await page.waitForSelector('.tiles');
+    const t = await text(page);
+    for (const want of ['₦250,000.00', '₦10,500.00', '3 open invoices', '1 invoice past the due date', '22 Dec 2026']) assert.ok(t.includes(want), want);
+    assert.ok(t.includes('Ngozi Eze') && t.includes('Owner'));
+    assert.equal(await page.evaluate(() => document.activeElement?.tagName), 'H1', 'focus moves to the page heading');
+    assert.equal(await page.locator('a[aria-current="page"]').innerText(), 'Home');
+  } finally { await ctx.close(); }
+});
+
+test('A2 Staff: a shorter menu, no dashboard call, and Owner pages say not available without calling the server', async () => {
+  const c = newCloud({ owner: false, caps: [] }); const { ctx, page } = await open(c);
+  try {
+    await signIn(page);
+    assert.deepEqual(await menu(page), ['Home', 'Documents', 'Waybills', 'Needs attention']);
+    assert.equal(c.args.some((x) => x.fn === 'dashboard_summary'), false);
+    for (const route of ['alerts', 'settings']) {
+      await page.evaluate((r) => { window.location.hash = `#/${r}`; }, route);
+      await page.waitForSelector('text=You do not have access to this page.');
+    }
+    assert.equal(c.args.some((x) => x.fn === 'list_owner_alerts'), false);
+    await page.evaluate(() => { window.location.hash = '#/nonsense'; });
+    await page.waitForSelector('text=Page not found');
+  } finally { await ctx.close(); }
+});
+
+test('A3 grace period: the read-only banner with the exact words and the days left, and no write button is drawn', async () => {
+  const c = newCloud({ mode: 'read_only', graceEnds: lagosDay(Date.now() + 5 * 86_400_000),
+    attention: [{ id: 'i1', user_name: 'Ada', kind: 'waybill.issue', status: 'attention', code: 'DELIVERY_DATE_BEFORE_ISSUE', document_id: 'd1', received_at: '2026-12-22T09:00:00Z', payload: {} }] });
+  const { ctx, page } = await open(c);
+  try {
+    await signIn(page);
+    const banner = await page.locator('.banner').innerText();
+    assert.equal(banner.replace(/\s+/g, ' ').trim(), 'Read-only. Plan expired. Read-only for 5 days left. Renew to continue creating invoices.');
+    await page.evaluate(() => { window.location.hash = '#/attention'; });
+    await page.waitForSelector('text=Set the delivery date to the issue date');
+    assert.equal(await page.locator('button:has-text("Mark as dealt with")').count(), 0);
+  } finally { await ctx.close(); }
+});
+
+test('A4 expired: the full page replaces the app and there is no menu and no list call', async () => {
+  const c = newCloud({ mode: 'blocked' }); const { ctx, page } = await open(c);
+  try {
+    await signIn(page);
+    await page.waitForSelector('text=Your subscription has expired. Your data is safe. Export it or renew to continue.');
+    assert.equal(await page.locator('nav[aria-label="Main"]').count(), 0);
+    assert.equal(c.args.some((x) => x.fn === 'list_documents' || x.fn === 'dashboard_summary'), false);
+    await page.click('text=Sign out');
+    await page.waitForSelector('#email');
+  } finally { await ctx.close(); }
+});
+
+test('A5 documents: list, one debounced search call, filters, paging, empty and error states with Retry', async () => {
+  const many = Array.from({ length: 45 }, (_, i) => doc(i + 1));
+  const c = newCloud({ docs: many }); const { ctx, page } = await open(c);
+  try {
+    await signIn(page);
+    await page.evaluate(() => { window.location.hash = '#/documents'; });
+    await page.waitForSelector('.card');
+    assert.equal(await page.locator('.card').count(), 20);
+    let t = await text(page);
+    assert.ok(t.includes('Invoice INV-2026-0001') && t.includes('₦1,500.00') && t.includes('Balance ₦500.00') && t.includes('Part paid') && t.includes('1 Dec 2026'.replace('1 Dec', '01 Dec')));
+    assert.ok(t.includes('1 to 20 of 45'));
+    await page.click('button:has-text("Next")');
+    await page.waitForFunction(() => document.querySelector('.pager p')?.textContent?.includes('21 to 40 of 45'));
+    assert.equal(c.args.filter((x) => x.fn === 'list_documents').at(-1)?.a.p_offset, 20);
+    await page.click('button:has-text("Next")'); await page.waitForFunction(() => document.querySelector('.pager p')?.textContent?.includes('41 to 45 of 45'));
+    assert.equal(await page.locator('button:has-text("Next")').isDisabled(), true);
+    const before = c.args.filter((x) => x.fn === 'list_documents').length;
+    await page.fill('#doc-q', 'Bright');                                      // typed in one go: one call after the pause, and paging starts again at the top
+    await page.waitForFunction(() => document.querySelector('.pager p')?.textContent?.includes('1 to 20 of 45'));
+    const searched = c.args.filter((x) => x.fn === 'list_documents').slice(before);
+    assert.equal(searched.filter((x) => x.a.p_query === 'Bright').length, 1, 'a single search call');
+    await page.selectOption('#doc-type', 'receipt');
+    await page.waitForFunction(() => true);
+    await page.waitForFunction(() => document.querySelector('#doc-type') !== null);
+    assert.equal(c.args.filter((x) => x.fn === 'list_documents').at(-1)?.a.p_doc_type, 'receipt');
+    c.docs = [];
+    await page.fill('#doc-q', 'zzz');
+    await page.waitForSelector('text=No documents match these filters.');
+    c.listFails = 1;
+    await page.fill('#doc-q', 'again');
+    await page.waitForSelector('[role=alert]:has-text("Could not load this (LIMIT_INVALID)")');
+    c.docs = [doc(1)];
+    await page.click('button:has-text("Retry")');
+    await page.waitForSelector('.card');
+    t = await text(page);
+    assert.ok(!t.includes('Could not load'));
+  } finally { await ctx.close(); }
+});
+
+test('A6 waybills list shows no money anywhere on the page', async () => {
+  const wb = { id: 'w1', number: 'WB-2026-0001', status: 'delivered', overdue: false, customer: { id: 'c', name: 'Bright Ltd' }, deliver_to_name: 'Site 4', delivery_date: '2026-12-03', source_number: 'INV-2026-0001', lines_count: 1,
+    delivered: { receiver_name: 'Chidi', delivered_at: '2026-12-03T10:00:00Z', recorded_offline: false } };
+  const c = newCloud({ waybills: [wb, { ...wb, id: 'w2', number: null, status: 'draft', delivered: null, lines_count: 4, overdue: true }] }); const { ctx, page } = await open(c);
+  try {
+    await signIn(page);
+    await page.evaluate(() => { window.location.hash = '#/waybills'; });
+    await page.waitForSelector('.card');
+    const t = await text(page);
+    for (const want of ['Waybill WB-2026-0001', 'Bright Ltd → Site 4', 'Delivered', '1 item', 'from INV-2026-0001', 'Received by Chidi on 03 Dec 2026', 'Waybill Draft', '4 items', 'Late']) assert.ok(t.includes(want), want);
+    assert.equal(/₦|NGN|\bprice\b.*\d/i.test(t.replace('A waybill never shows prices or amounts.', '')), false, 'no money on a waybill page');
+  } finally { await ctx.close(); }
+});
+
+test('A7 needs attention: plain words, mark as dealt with sends the item and the list refreshes', async () => {
+  const item = (id: string, code: string | null) => ({ id, user_name: 'Ada', kind: 'waybill.issue', status: 'attention', code, document_id: 'd', received_at: '2026-12-22T09:00:00Z', payload: {} });
+  const c = newCloud({ attention: [item('i1', 'DELIVERY_DATE_BEFORE_ISSUE'), item('i2', 'BRAND_NEW_CODE')] }); const { ctx, page } = await open(c);
+  try {
+    await signIn(page);
+    await page.evaluate(() => { window.location.hash = '#/attention'; });
+    await page.waitForSelector('text=The server held this item (BRAND_NEW_CODE).');
+    assert.equal(await page.locator('.card').count(), 2);
+    await page.locator('.card').first().locator('button').click();
+    await page.waitForFunction(() => document.querySelectorAll('.card').length === 1);
+    assert.deepEqual(c.args.filter((x) => x.fn === 'resolve_sync_intent').map((x) => x.a.p_intent_id), ['i1']);
+    await page.locator('.card').first().locator('button').click();
+    await page.waitForSelector('text=Nothing needs attention.');
+  } finally { await ctx.close(); }
+});
+
+test('A8 alerts (Owner): unread count, mark one, mark all', async () => {
+  const al = (id: number, read: string | null) => ({ id, kind: 'signature_changed', payload: { old_version: 'v1', new_version: 'v2' }, created_at: '2026-12-22T09:00:00Z', read_at: read, emailed_at: null });
+  const c = newCloud({ alerts: [al(1, null), al(2, null), al(3, '2026-12-21T09:00:00Z')] }); const { ctx, page } = await open(c);
+  try {
+    await signIn(page);
+    await page.evaluate(() => { window.location.hash = '#/alerts'; });
+    await page.waitForSelector('text=2 unread');
+    assert.ok((await text(page)).includes('Signature changed') && (await text(page)).includes('New version'));
+    await page.locator('.card').first().locator('button:has-text("Mark as read")').click();
+    await page.waitForSelector('text=1 unread');
+    assert.equal(c.args.filter((x) => x.fn === 'mark_alert_read').at(-1)?.a.p_id, 1);
+    await page.click('button:has-text("Mark all as read")');
+    await page.waitForSelector('text=All read');
+    assert.equal(await page.locator('button:has-text("Mark as read")').count(), 0);
+  } finally { await ctx.close(); }
+});
+
+test('A9 offline: the calm banner shows, a refresh says offline with Retry, and coming back works', async () => {
+  const c = newCloud(); const { ctx, page } = await open(c);
+  try {
+    await signIn(page);
+    await page.evaluate(() => { window.location.hash = '#/documents'; });
+    await page.waitForSelector('.card');
+    c.offline = true; await ctx.setOffline(true);
+    await page.waitForSelector('text=You are offline. Lists will refresh when you reconnect.');
+    await page.fill('#doc-q', 'x');
+    await page.waitForSelector('[role=alert]:has-text("You are offline. Connect to the internet to see this.")');
+    c.offline = false; await ctx.setOffline(false);
+    await page.waitForSelector('.banner:has-text("offline")', { state: 'detached' });
+    await page.click('button:has-text("Retry")');
+    await page.locator('.card').or(page.locator('text=No documents match these filters.')).first().waitFor();
+  } finally { await ctx.close(); }
+});
+
+test('A10 sign-in errors: wrong password, wrong code, no access; the password field is a password field', async () => {
+  let c = newCloud(); let { ctx, page } = await open(c);
+  try {
+    assert.equal(await page.getAttribute('#password', 'type'), 'password');
+    await signIn(page, 'wrong');
+    await page.waitForSelector('[role=alert]:has-text("Email or password is not right.")');
+    await page.fill('#password', 'right'); await page.click('button[type=submit]');
+    await page.waitForSelector('#code'); await page.fill('#code', '000000'); await page.click('button[type=submit]');
+    await page.waitForSelector('[role=alert]:has-text("That code is not right")');
+    await page.fill('#code', '123456'); await page.click('button[type=submit]');
+    await page.waitForSelector('nav[aria-label="Main"]');
+  } finally { await ctx.close(); }
+  c = newCloud({ sessionStatus: 403 }); ({ ctx, page } = await open(c));
+  try { await signIn(page); await page.waitForSelector('text=This account is not active for this business.'); assert.equal(await page.locator('nav[aria-label="Main"]').count(), 0); } finally { await ctx.close(); }
+});
+
+test('A11 a refused token sends the person back to sign in and clears the screen', async () => {
+  const c = newCloud(); const { ctx, page } = await open(c);
+  try {
+    await signIn(page);
+    await page.evaluate(() => { window.location.hash = '#/documents'; });
+    await page.waitForSelector('.card');
+    c.listFails = 1; c.listStatus = 401;
+    await page.fill('#doc-q', 'x');
+    await page.waitForSelector('#email');
+    assert.ok((await text(page)).includes('Please sign in again.'));
+    assert.equal(await page.locator('.card').count(), 0);
+  } finally { await ctx.close(); }
+});
+
+test('A12 layout at 375, 768 and 1280 px: no sideways scroll, targets at least 44 px, nothing in browser storage, no inline script', async () => {
+  const c = newCloud(); const { ctx, page } = await open(c);
+  try {
+    await signIn(page);
+    await page.evaluate(() => { window.location.hash = '#/documents'; });
+    await page.waitForSelector('.card');
+    for (const w of [375, 768, 1280]) {
+      await page.setViewportSize({ width: w, height: 800 });
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth), true, `no sideways scroll at ${w}`);
+      const small = await page.evaluate(() => [...document.querySelectorAll('button, a.btn, input:not([type=checkbox]), select')].filter((e) => { const r = e.getBoundingClientRect(); return r.width > 0 && (r.height < 43.5 || r.width < 43.5); }).map((e) => e.id || e.textContent));
+      assert.deepEqual(small, [], `touch targets at ${w}`);
+    }
+    assert.deepEqual(await page.evaluate(() => [localStorage.length, sessionStorage.length, document.cookie]), [0, 0, '']);
+    assert.equal(await page.evaluate(() => document.querySelectorAll('script:not([src])').length), 0);
+    assert.equal(await page.evaluate(() => document.documentElement.lang), 'en');
+  } finally { await ctx.close(); }
+});
+
+test('A13 a page with no project set up says so instead of failing silently', async () => {
+  const ctx = await browser.newContext(); const page = await ctx.newPage();
+  try { await page.goto(`${BASE}?unset`); await page.waitForSelector('text=This app is not set up yet.'); } finally { await ctx.close(); }
+});
