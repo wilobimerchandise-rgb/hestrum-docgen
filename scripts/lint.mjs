@@ -2,7 +2,7 @@
 // No dependencies. A small scanner separates code from comments and string contents first, so a rule never fires on a word inside a string or a
 // regular expression, and a URL such as https://x.y is never mistaken for a comment.
 //
-//   node scripts/lint.mjs          checks src/, web/, supabase/ and scripts/ (test files are not shipped code and are skipped)
+//   node scripts/lint.mjs          checks src/, web/, supabase/, scripts/ and app/ (test files are not shipped code and are skipped)
 //
 // A rule can be waived only by an entry in ALLOW below: file, rule and a written reason. An entry that no longer matches anything fails the
 // build too, so a waiver cannot outlive the code it excused.
@@ -27,8 +27,8 @@ export const ALLOW = [
   { file: 'scripts/make-lease-key.mjs', rule: 'CONSOLE_LOG', reason: 'A command-line tool whose only job is to print the new key pair for the operator to copy into the secrets manager.' },
 ];
 
-const SCRIPT_EXT = new Set(['.js', '.mjs', '.cjs', '.ts']);
-const ROOTS = ['src', 'web', 'supabase', 'scripts'];
+const SCRIPT_EXT = new Set(['.js', '.mjs', '.cjs', '.ts', '.tsx']);
+const ROOTS = ['src', 'web', 'supabase', 'scripts', 'app'];
 const SKIP_DIRS = new Set(['node_modules', 'dist', 'build', '.git']);
 const TEST_FILE = /\.test\.[cm]?[jt]s$/;
 const REGEX_AFTER_WORD = new Set(['return', 'typeof', 'case', 'delete', 'void', 'throw', 'in', 'of', 'instanceof', 'new', 'else', 'do', 'yield', 'await']);
