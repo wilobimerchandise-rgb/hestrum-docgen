@@ -21,3 +21,10 @@ export const KIND: Record<string, string> = {
 };
 export const label = (table: Record<string, string>, key: string | null): string => (key === null ? '' : table[key] ?? key);
 export const humanise = (key: string): string => key.replace(/[._]+/g, ' ').replace(/^./, (c) => c.toUpperCase());
+
+export const METHOD: Record<string, string> = { transfer: 'Bank transfer', cash: 'Cash', pos: 'POS', cheque: 'Cheque' };
+export const PAY_STATUS: Record<string, string> = { pending_verification: 'Waiting to be checked', confirmed: 'Confirmed', reversed: 'Reversed' };
+export const TIMELINE: Record<string, string> = {
+  created: 'Created', submitted: 'Submitted for approval', issued: 'Approved and issued', share_link_created: 'Share link created', share_link_revoked: 'Share link turned off',
+  customer_viewed: 'Opened by the customer', payment_confirmed: 'Payment confirmed', payment_reversed: 'Payment reversed', voided: 'Voided',
+};
