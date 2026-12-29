@@ -4,11 +4,12 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { naira, shortDate, shortDateTime, qty, daysBetween, lagosDay, plural } from '../src/lib/fmt.ts';
 import { parseRoute, hrefFor, documentHref, documentIdFromHash } from '../src/lib/route.ts';
-import { NAV, allowed, can, canWrite, visibleNav } from '../src/lib/caps.ts';
-import { parseSession, parseBanner, parseDashboard, parseDocPage, parseWaybillPage, parseAttention, parseAlerts, parseDocDetail } from '../src/lib/model.ts';
+import { NAV, allowed, can, canWrite, documentActions, visibleNav } from '../src/lib/caps.ts';
+import { parseSession, parseBanner, parseDashboard, parseDocPage, parseWaybillPage, parseAttention, parseAlerts, parseDocDetail, parseShareCreated, parseShareLinks } from '../src/lib/model.ts';
 import type { Session } from '../src/lib/model.ts';
 import { classify, createRpc } from '../src/lib/rpc.ts';
-import { describeAttention, humanise, label, STATUS } from '../src/lib/words.ts';
+import { actionError, describeAttention, humanise, label, STATUS } from '../src/lib/words.ts';
+import { expiryFromDays, requestPdfLink, shareUrl, whatsappShare } from '../src/lib/share.ts';
 import { readConfig } from '../src/config.ts';
 
 const session = (over: Partial<Session> = {}): Session => ({ userId: 'u', fullName: 'Ada', isOwner: false, roleName: 'Staff', mode: 'full', reason: 'ACTIVE', caps: [], ...over });
@@ -171,11 +172,17 @@ test('W1 words: known codes are explained, unknown codes are shown as they are, 
 
 test('C1 config: both values needed; the signature page address is checked', () => {
   const doc = (metas: Record<string, string>) => ({ querySelector: (sel: string) => { const m = /name="([^"]+)"/.exec(sel); const v = m ? metas[m[1]!] : undefined; return v === undefined ? null : { getAttribute: () => v }; } }) as unknown as Document;
-  assert.deepEqual(readConfig(doc({ 'hestrum-supabase-url': 'https://p.supabase.co', 'hestrum-anon-key': 'pub' })), { supabaseUrl: 'https://p.supabase.co', anonKey: 'pub', signaturePage: '../signature/' });
+  assert.deepEqual(readConfig(doc({ 'hestrum-supabase-url': 'https://p.supabase.co', 'hestrum-anon-key': 'pub' })), { supabaseUrl: 'https://p.supabase.co', anonKey: 'pub', signaturePage: '../signature/', sharePage: '../share/', pdfLinkUrl: 'https://p.supabase.co/functions/v1/pdf-link' });
   assert.equal(readConfig(doc({ 'hestrum-supabase-url': 'https://p.supabase.co', 'hestrum-anon-key': '' })), null);
   assert.equal(readConfig(doc({ 'hestrum-supabase-url': 'not a url', 'hestrum-anon-key': 'pub' })), null);
   assert.equal(readConfig(doc({ 'hestrum-supabase-url': 'https://p.supabase.co', 'hestrum-anon-key': 'pub', 'hestrum-signature-page': 'javascript:alert(1)' }))?.signaturePage, '../signature/');
   assert.equal(readConfig(doc({ 'hestrum-supabase-url': 'https://p.supabase.co', 'hestrum-anon-key': 'pub', 'hestrum-signature-page': '/signature/' }))?.signaturePage, '/signature/');
+  const base = { 'hestrum-supabase-url': 'https://p.supabase.co/', 'hestrum-anon-key': 'pub' };
+  assert.equal(readConfig(doc({ ...base, 'hestrum-share-page': '/s/' }))?.sharePage, '/s/');
+  assert.equal(readConfig(doc({ ...base, 'hestrum-share-page': 'javascript:alert(1)' }))?.sharePage, '../share/');
+  assert.equal(readConfig(doc({ ...base, 'hestrum-pdf-link-url': 'https://fn.example.ng/pdf-link' }))?.pdfLinkUrl, 'https://fn.example.ng/pdf-link');
+  assert.equal(readConfig(doc({ ...base, 'hestrum-pdf-link-url': 'http://fn.example.ng/pdf-link' }))?.pdfLinkUrl, 'https://p.supabase.co/functions/v1/pdf-link', 'only https is accepted');
+  assert.equal(readConfig(doc({ ...base, 'hestrum-pdf-link-url': 'javascript:alert(1)' }))?.pdfLinkUrl, 'https://p.supabase.co/functions/v1/pdf-link');
 });
 
 test('F6 quantity in thousandths and date-times in Lagos time; bad input is a dash', () => {
@@ -237,4 +244,83 @@ test('M9 parseDocDetail refuses numbers where money should be text, missing part
     { ...o, number: 5 }, { ...o, payment_terms_days: 'x' }, { ...o, payment_terms_days: -3 },
   ];
   for (const bad of bads) assert.equal(parseDocDetail(bad), null, JSON.stringify(bad)?.slice(0, 120));
+});
+
+const sess = (over: Partial<Session> = {}): Session => ({ userId: 'u', fullName: 'N', isOwner: false, roleName: 'Staff', mode: 'full', reason: 'ACTIVE', caps: [], ...over });
+const dd = (status: string, number: string | null = 'INV-2026-0001') => ({ status, number, docType: 'invoice' });
+
+test('K1 which action buttons show, by status, role, capability and access mode', () => {
+  const owner = sess({ isOwner: true });
+  assert.deepEqual(documentActions(owner, dd('draft', null)), ['approve']);
+  assert.deepEqual(documentActions(owner, dd('pending_approval', null)), ['approve', 'return']);
+  assert.deepEqual(documentActions(owner, dd('issued')), ['void', 'share', 'download']);
+  assert.deepEqual(documentActions(owner, dd('accepted')), ['share', 'download']);
+  assert.deepEqual(documentActions(owner, dd('void')), ['download']);
+  const maker = sess({ caps: ['draft.create_own'] });
+  assert.deepEqual(documentActions(maker, dd('draft', null)), ['submit']);
+  assert.deepEqual(documentActions(maker, dd('pending_approval', null)), []);
+  assert.deepEqual(documentActions(maker, dd('issued')), ['download']);
+  const approver = sess({ caps: ['documents.approve_issue', 'documents.void', 'documents.share'] });
+  assert.deepEqual(documentActions(approver, dd('pending_approval', null)), ['approve'], 'only the Owner returns a document');
+  assert.deepEqual(documentActions(approver, dd('draft', null)), [], 'a non-Owner approves only what was submitted');
+  assert.deepEqual(documentActions(approver, dd('issued')), ['void', 'share', 'download']);
+  assert.deepEqual(documentActions(sess({ caps: ['documents.share'] }), dd('issued', null)), [], 'no number, no share and no PDF');
+  for (const mode of ['read_only', 'blocked'] as const) {
+    assert.deepEqual(documentActions(sess({ isOwner: true, mode }), dd('issued')), ['download'], mode);
+    assert.deepEqual(documentActions(sess({ isOwner: true, mode }), dd('pending_approval', null)), [], mode);
+  }
+});
+
+test('K2 the customer link: token after #, only 64 lower-case hex, page address checked, WhatsApp text encoded', () => {
+  const t = 'ab'.repeat(32);
+  assert.equal(shareUrl('../share/', 'https://app.example.ng/app/index.html', t), `https://app.example.ng/share/#${t}`);
+  assert.equal(shareUrl('/s/', 'https://app.example.ng/app/?x=1#/documents', t), `https://app.example.ng/s/#${t}`);
+  assert.equal(shareUrl('https://pay.example.ng/v/?a=1#old', 'https://app.example.ng/', t), `https://pay.example.ng/v/#${t}`);
+  for (const bad of ['', 'AB'.repeat(32), 'ab'.repeat(31), 'ab'.repeat(33), `${t} `, 'zz'.repeat(32)]) assert.equal(shareUrl('../share/', 'https://a.test/', bad), null, bad);
+  assert.equal(shareUrl('javascript:alert(1)', 'https://a.test/', t), null);
+  assert.equal(whatsappShare('invoice INV-1', 'https://a.test/#x'), `https://wa.me/?text=${encodeURIComponent('Hello, here is your invoice INV-1 from us: https://a.test/#x')}`);
+});
+
+test('K3 link expiry from days: none, a future time, or a refusal', () => {
+  const now = Date.UTC(2026, 11, 26, 10, 0, 0);
+  assert.equal(expiryFromDays('0', now), null); assert.equal(expiryFromDays('', now), null);
+  assert.equal(expiryFromDays('7', now), '2027-01-02T10:00:00.000Z');
+  assert.equal(expiryFromDays('365', now), '2027-12-26T10:00:00.000Z');
+  for (const bad of ['-1', '1.5', 'abc', '366', '1000', ' 7']) assert.equal(expiryFromDays(bad, now), undefined, bad);
+});
+
+test('K4 share answers are checked: the token must be 64 hex, links need every field', () => {
+  const t = 'cd'.repeat(32);
+  assert.deepEqual(parseShareCreated({ link_id: 'L', token: t, expires_at: null }), { linkId: 'L', token: t, expiresAt: null });
+  for (const bad of [null, [], { link_id: 'L', token: 'short', expires_at: null }, { link_id: 'L', token: t.toUpperCase(), expires_at: null }, { token: t, expires_at: null }, { link_id: 'L', token: t, expires_at: 5 }]) assert.equal(parseShareCreated(bad), null);
+  const row = { link_id: 'L', created_at: '2026-12-20T10:00:00Z', expires_at: null, revoked_at: null, state: 'active', view_count: 3, last_viewed_at: null };
+  assert.deepEqual(parseShareLinks([row]), [{ linkId: 'L', createdAt: '2026-12-20T10:00:00Z', expiresAt: null, revokedAt: null, state: 'active', views: 3, lastViewedAt: null }]);
+  assert.deepEqual(parseShareLinks([]), []);
+  for (const bad of [{}, null, [{ ...row, state: 'weird' }], [{ ...row, view_count: -1 }], [{ ...row, created_at: undefined }], ['x']]) assert.equal(parseShareLinks(bad), null);
+});
+
+test('K5 action errors are plain words; a code with no words is shown, not hidden; offline and mfa are named', () => {
+  assert.equal(actionError('error', 'NOT_YOUR_DRAFT'), 'Only the person who made this draft can submit it.');
+  assert.equal(actionError('denied', 'CAPABILITY_DENIED'), 'You do not have permission to do this.');
+  assert.equal(actionError('denied', null), 'You do not have permission to do this.');
+  assert.equal(actionError('error', 'SOMETHING_NEW'), 'The server refused this (SOMETHING_NEW).');
+  assert.equal(actionError('error', null), 'That did not work. Try again.');
+  assert.match(actionError('offline', null), /offline/); assert.match(actionError('mfa', 'MFA_REQUIRED'), /sign in again/); assert.match(actionError('blocked', 'ACCESS_READ_ONLY'), /subscription/);
+});
+
+test('K6 the PDF link call: sends the bearer and id, accepts only an https link, and names each refusal', async () => {
+  const seen: Array<{ url: string; init: RequestInit }> = [];
+  const make = (status: number, body: unknown): typeof fetch => (async (url: RequestInfo | URL, init?: RequestInit) => { seen.push({ url: String(url), init: init ?? {} }); return new Response(JSON.stringify(body), { status }); }) as typeof fetch;
+  const base = { url: 'https://p.supabase.co/functions/v1/pdf-link', anonKey: 'pub', token: 'tok', documentId: 'd1' };
+  const ok = await requestPdfLink({ ...base, fetchFn: make(200, { url: 'https://f.test/a.pdf?t=1', filename: 'INV-1.pdf' }) });
+  assert.deepEqual(ok, { ok: true, url: 'https://f.test/a.pdf?t=1', filename: 'INV-1.pdf' });
+  assert.equal(seen[0]!.init.body, JSON.stringify({ kind: 'document', document_id: 'd1' }));
+  assert.equal((seen[0]!.init.headers as Record<string, string>).Authorization, 'Bearer tok');
+  assert.equal(seen[0]!.init.credentials, 'omit');
+  assert.deepEqual(await requestPdfLink({ ...base, fetchFn: make(200, { url: 'https://f.test/a.pdf', filename: '../evil' }) }), { ok: true, url: 'https://f.test/a.pdf', filename: 'document.pdf' });
+  for (const bad of [{ url: 'http://f.test/a.pdf' }, { url: 'javascript:alert(1)' }, { url: 5 }, {}, null]) assert.deepEqual(await requestPdfLink({ ...base, fetchFn: make(200, bad) }), { ok: false, kind: 'error' });
+  const kinds: Array<[number, string]> = [[401, 'signin'], [403, 'denied'], [404, 'missing'], [409, 'not_ready'], [502, 'error'], [500, 'error']];
+  for (const [status, kind] of kinds) assert.deepEqual(await requestPdfLink({ ...base, fetchFn: make(status, { error: 'x' }) }), { ok: false, kind }, String(status));
+  const down = (async () => { throw new TypeError('network'); }) as unknown as typeof fetch;
+  assert.deepEqual(await requestPdfLink({ ...base, fetchFn: down }), { ok: false, kind: 'error' });
 });
