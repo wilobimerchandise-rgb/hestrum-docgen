@@ -1,8 +1,8 @@
 // What the person may see. This only decides what to SHOW. The server checks every action again, so hiding is never the lock.
 import type { Session } from './model.ts';
-import type { RouteName } from './route.ts';
+import type { MenuRoute } from './route.ts';
 
-export interface NavItem { route: Exclude<RouteName, 'notfound'>; label: string; needs: string | 'owner' | null; }
+export interface NavItem { route: MenuRoute; label: string; needs: string | 'owner' | null; }
 
 export const NAV: readonly NavItem[] = [
   { route: 'home', label: 'Home', needs: null },
