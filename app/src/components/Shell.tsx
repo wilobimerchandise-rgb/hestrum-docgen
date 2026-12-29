@@ -25,6 +25,7 @@ export function Shell({ route, children }: { route: RouteName; children: ReactNo
   useEffect(() => { mainRef.current?.querySelector('h1')?.focus(); }, [route]);
   if (session === null) return null;
   const nav = visibleNav(session);
+  const current: RouteName = route === 'document' ? 'documents' : route;
   return (
     <>
       <a className="skip" href="#main">Skip to content</a>
@@ -36,7 +37,7 @@ export function Shell({ route, children }: { route: RouteName; children: ReactNo
       <nav className="nav" aria-label="Main">
         <ul>
           {nav.map((n) => (
-            <li key={n.route}><a className="btn" href={hrefFor(n.route)} aria-current={n.route === route ? 'page' : undefined}>{n.label}</a></li>
+            <li key={n.route}><a className="btn" href={hrefFor(n.route)} aria-current={n.route === current ? 'page' : undefined}>{n.label}</a></li>
           ))}
         </ul>
       </nav>
