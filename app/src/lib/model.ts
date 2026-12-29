@@ -222,3 +222,39 @@ export function parseShareLinks(v: unknown): ShareLink[] | null {
   }
   return out;
 }
+
+export interface PendingPayment { paymentId: string; customerId: string; customer: string; amount: string; method: string; paidOn: string; reference: string | null; recordedBy: string | null; recordedAt: string; mine: boolean; }
+export interface OpenInvoiceRow { invoiceId: string; number: string | null; issueDate: string | null; dueDate: string | null; total: string; balance: string; overdue: boolean; }
+export interface Confirmed { paymentId: string; receiptId: string; receiptNumber: string; already: boolean; }
+
+export const parsePendingPayments = (v: unknown): Page<PendingPayment> | null => page(v, (r) => {
+  const paymentId = str(r.payment_id); const c = rec(r.customer); const amount = kobo(r.amount); const method = str(r.method); const paidOn = str(r.paid_on);
+  const reference = optStr(r.reference); const by = optStr(r.recorded_by_name); const at = str(r.recorded_at);
+  const customerId = c ? str(c.id) : null; const customer = c ? str(c.name) : null;
+  if (paymentId === null || customerId === null || customer === null || amount === null || amount.startsWith('-') || method === null || paidOn === null
+    || reference === undefined || by === undefined || at === null || typeof r.mine !== 'boolean') return null;
+  return { paymentId, customerId, customer, amount, method, paidOn, reference, recordedBy: by, recordedAt: at, mine: r.mine };
+});
+
+export function parseOpenInvoices(v: unknown): OpenInvoiceRow[] | null {
+  if (!Array.isArray(v)) return null;
+  const out: OpenInvoiceRow[] = [];
+  for (const it of v) {
+    const r = rec(it); if (!r) return null;
+    const invoiceId = str(r.invoice_id); const number = optStr(r.number); const issueDate = optStr(r.issue_date); const dueDate = optStr(r.due_date);
+    const total = kobo(r.total); const balance = kobo(r.balance);
+    if (invoiceId === null || number === undefined || issueDate === undefined || dueDate === undefined || total === null || balance === null || balance.startsWith('-') || typeof r.overdue !== 'boolean') return null;
+    out.push({ invoiceId, number, issueDate, dueDate, total, balance, overdue: r.overdue });
+  }
+  return out;
+}
+
+/** record_payment answers with the new payment's id. */
+export const parsePaymentId = (v: unknown): string | null => (typeof v === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(v) ? v : null);
+
+export function parseConfirmed(v: unknown): Confirmed | null {
+  const o = rec(v); if (!o) return null;
+  const paymentId = str(o.payment_id); const receiptId = str(o.receipt_id); const receiptNumber = str(o.receipt_number);
+  if (paymentId === null || receiptId === null || receiptNumber === null || typeof o.already_confirmed !== 'boolean') return null;
+  return { paymentId, receiptId, receiptNumber, already: o.already_confirmed };
+}
