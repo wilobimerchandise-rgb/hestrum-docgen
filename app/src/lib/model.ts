@@ -258,3 +258,18 @@ export function parseConfirmed(v: unknown): Confirmed | null {
   if (paymentId === null || receiptId === null || receiptNumber === null || typeof o.already_confirmed !== 'boolean') return null;
   return { paymentId, receiptId, receiptNumber, already: o.already_confirmed };
 }
+
+export interface CustomerHit { id: string; name: string; phone: string | null; }
+
+/** The rows of search_customers, kept to what a person needs to pick the right one: the name and a phone number to tell two of the same name apart. */
+export function parseCustomerHits(v: unknown): CustomerHit[] | null {
+  if (!Array.isArray(v)) return null;
+  const out: CustomerHit[] = [];
+  for (const it of v) {
+    const r = rec(it); if (!r) return null;
+    const id = str(r.id); const name = str(r.name); const phone = optStr(r.phone);
+    if (id === null || name === null || phone === undefined) return null;
+    out.push({ id, name, phone });
+  }
+  return out;
+}
