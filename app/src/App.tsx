@@ -9,8 +9,9 @@ import { Waybills } from './pages/Waybills.tsx';
 import { Attention } from './pages/Attention.tsx';
 import { Alerts } from './pages/Alerts.tsx';
 import { Settings } from './pages/Settings.tsx';
+import { DocumentDetail } from './pages/DocumentDetail.tsx';
 import { allowed, NAV } from './lib/caps.ts';
-import { parseRoute } from './lib/route.ts';
+import { documentIdFromHash, parseRoute } from './lib/route.ts';
 import type { RouteName } from './lib/route.ts';
 
 const subscribe = (fn: () => void) => { window.addEventListener('hashchange', fn); return () => window.removeEventListener('hashchange', fn); };
@@ -18,7 +19,8 @@ const hash = () => window.location.hash;
 
 export function App() {
   const { phase, session } = useApp();
-  const route: RouteName = parseRoute(useSyncExternalStore(subscribe, hash, () => ''));
+  const here = useSyncExternalStore(subscribe, hash, () => '');
+  const route: RouteName = parseRoute(here);
 
   if (phase === 'signed_out' || phase === 'needs_code') return <SignIn />;
   if (phase === 'loading') return <main id="main" tabIndex={-1}><p className="state" role="status">Loading&hellip;</p></main>;
@@ -33,6 +35,7 @@ export function App() {
       {!permitted ? <><h1 tabIndex={-1}>Not available</h1><p>You do not have access to this page.</p></>
         : route === 'home' ? <Home />
         : route === 'documents' ? <Documents />
+        : route === 'document' ? <DocumentDetail id={documentIdFromHash(here)} />
         : route === 'waybills' ? <Waybills />
         : route === 'attention' ? <Attention />
         : route === 'alerts' ? <Alerts />
