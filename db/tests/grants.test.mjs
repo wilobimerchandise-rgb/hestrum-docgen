@@ -70,7 +70,7 @@ await t('G1 anonymous visitors can run no function at all: every public entry po
   assert.deepEqual(names(rows, 'anon'), []);
 });
 
-await t('G2 signed-in people can run exactly these 103 functions: Owner and Staff actions, reads, Developer-only functions that check for a platform admin, and pure helpers', async () => {
+await t('G2 signed-in people can run exactly these 108 functions: Owner and Staff actions, reads, Developer-only functions that check for a platform admin, and pure helpers', async () => {
   // Reviewed by hand. Anything not listed (write_audit, role_snapshot, require_fresh_mfa, every worker and _core function) must stay closed.
   // When a migration adds a function that people should be able to call, add it here on purpose; a surprise entry means a forgotten revoke.
   const allowed = [
@@ -118,7 +118,9 @@ await t('G2 signed-in people can run exactly these 103 functions: Owner and Staf
     "list_documents(text,text,text,uuid,date,date,text,boolean,integer,integer)",
     "list_exports(integer)",
     "list_import_batches(integer)",
+    "list_open_invoices(uuid)",
     "list_owner_alerts(boolean,integer)",
+    "list_pending_payments(integer,integer)",
     "list_share_links(uuid)",
     "list_sync_attention(integer)",
     "list_waybills(text,text,date,date,uuid,boolean,integer,integer)",
@@ -185,7 +187,7 @@ await t('G2 signed-in people can run exactly these 103 functions: Owner and Staf
   const open = names(rows, 'auth');
   assert.deepEqual(open.filter((x) => !allowed.includes(x)), [], 'open to signed-in people but not on the list');
   assert.deepEqual(allowed.filter((x) => !open.includes(x)), [], 'on the list but not open');
-  assert.equal(open.length, 106);
+  assert.equal(open.length, 108);
   for (const closed of ['write_audit', 'role_snapshot', 'require_fresh_mfa']) {
     assert.ok(rows.some((r) => r.name === closed), `${closed} should exist`);
     assert.ok(!rows.some((r) => r.name === closed && (r.auth || r.anon)), `${closed} is open`);
