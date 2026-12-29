@@ -12,10 +12,13 @@ import type { DocDetail, ShareCreated } from '../lib/model.ts';
 import { expiryFromDays, pdfError, requestPdfLink, shareUrl, whatsappShare } from '../lib/share.ts';
 import { DOC_TYPE, actionError, label } from '../lib/words.ts';
 
+/** What the buttons need to know about a document: the detail page and the approval queue both have these four. */
+export type Subject = Pick<DocDetail, 'id' | 'docType' | 'number' | 'status'>;
+
 const STATE_WORDS: Record<string, string> = { active: 'Working', expired: 'Expired', revoked: 'Turned off' };
 
 // The customer link. The token comes back once from the server and is held only in this panel's memory: closing the panel forgets it.
-function SharePanel({ d, onClose }: { d: DocDetail; onClose: () => void }) {
+function SharePanel({ d, onClose }: { d: Subject; onClose: () => void }) {
   const { rpc, config, expire } = useApp();
   const { state, reload } = useQuery((signal) => rpc('list_share_links', { p_document_id: d.id }, parseShareLinks, signal), [rpc, d.id]);
   const [days, setDays] = useState('30');
@@ -113,7 +116,8 @@ function ReasonForm({ id, verb, busy, onSubmit, onCancel }: { id: string; verb: 
   );
 }
 
-export function DocumentActions({ d, onChanged }: { d: DocDetail; onChanged: (message: string) => void }) {
+/** `only` limits the buttons (the approval queue draws just Approve and Return, as a plain row with no heading). `who` is read out with each button there. */
+export function DocumentActions({ d, onChanged, only, who }: { d: Subject; onChanged: (message: string) => void; only?: readonly ActionId[]; who?: string }) {
   const { rpc, session, config, token, expire } = useApp();
   const [open, setOpen] = useState<ActionId | null>(null);
   const [busy, setBusy] = useState(false);
@@ -123,9 +127,11 @@ export function DocumentActions({ d, onChanged }: { d: DocDetail; onChanged: (me
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
 
   if (session === null) return null;
-  const actions = documentActions(session, d);
+  const actions = documentActions(session, d).filter((a) => only === undefined || only.includes(a));
   if (actions.length === 0) return null;
   const name = `${label(DOC_TYPE, d.docType)} ${d.number ?? '(draft)'}`;
+  const spoken = (text: string): string | undefined => (who === undefined ? undefined : `${text}: ${name} for ${who}`);
+  const compact = only !== undefined;
 
   async function act<T>(fn: string, args: Record<string, unknown>, parse: (v: unknown) => T | null, message: (data: T) => string) {
     if (busy) return;
@@ -152,13 +158,13 @@ export function DocumentActions({ d, onChanged }: { d: DocDetail; onChanged: (me
   }
 
   return (
-    <section aria-labelledby="actions-h">
-      <h2 id="actions-h">Actions</h2>
+    <section aria-labelledby={compact ? undefined : 'actions-h'} aria-label={compact ? `Actions for ${name}` : undefined}>
+      {!compact && <h2 id="actions-h">Actions</h2>}
       <p className="error" role="alert" hidden={failed === ''}>{failed}</p>
       <p className="row">
         {actions.includes('submit') && <button className="btn primary" type="button" disabled={busy} onClick={() => void act('submit_document', { p_id: d.id }, () => true, () => 'Submitted. It now waits for approval.')}>Submit for approval</button>}
-        {actions.includes('approve') && <button className="btn primary" type="button" disabled={busy} onClick={() => setOpen('approve')}>Approve and issue</button>}
-        {actions.includes('return') && <button className="btn" type="button" disabled={busy} onClick={() => setOpen('return')}>Return with a comment</button>}
+        {actions.includes('approve') && <button className="btn primary" type="button" disabled={busy} aria-label={spoken('Approve and issue')} onClick={() => setOpen('approve')}>Approve and issue</button>}
+        {actions.includes('return') && <button className="btn" type="button" disabled={busy} aria-label={spoken('Return with a comment')} onClick={() => setOpen('return')}>Return with a comment</button>}
         {actions.includes('share') && <button className="btn" type="button" disabled={busy} onClick={() => setOpen('share')}>Share with the customer</button>}
         {actions.includes('download') && <button className="btn" type="button" disabled={busy} onClick={() => void download()}>{busy && open === null ? 'Getting the PDF\u2026' : 'Download PDF'}</button>}
         {actions.includes('void') && <button className="btn danger" type="button" disabled={busy} onClick={() => setOpen('void')}>Void</button>}
@@ -175,13 +181,13 @@ export function DocumentActions({ d, onChanged }: { d: DocDetail; onChanged: (me
 
       <Modal open={open === 'return'} title={`Return ${name} with a comment`} busy={busy} onClose={() => setOpen((o) => (o === 'return' ? null : o))}>
         <p className="hint">The person who made it sees your comment and can fix it.</p>
-        <ReasonForm id="return-reason" verb="Return it" busy={busy} onCancel={() => setOpen(null)}
+        <ReasonForm id={`return-reason-${d.id}`} verb="Return it" busy={busy} onCancel={() => setOpen(null)}
           onSubmit={(reason) => void act('return_document', { p_id: d.id, p_reason: reason }, () => true, () => 'Returned with your comment.')} />
       </Modal>
 
       <Modal open={open === 'void'} title={`Void ${name}?`} busy={busy} onClose={() => setOpen((o) => (o === 'void' ? null : o))}>
         <p>A voided document stays on record but no longer counts. This cannot be undone.</p>
-        <ReasonForm id="void-reason" verb="Void it" busy={busy} onCancel={() => setOpen(null)}
+        <ReasonForm id={`void-reason-${d.id}`} verb="Void it" busy={busy} onCancel={() => setOpen(null)}
           onSubmit={(reason) => void act('void_document', { p_id: d.id, p_reason: reason }, () => true, () => 'Voided.')} />
       </Modal>
 
