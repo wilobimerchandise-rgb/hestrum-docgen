@@ -5,6 +5,7 @@ import { FullPage } from './components/FullPage.tsx';
 import { Shell } from './components/Shell.tsx';
 import { Home } from './pages/Home.tsx';
 import { Documents } from './pages/Documents.tsx';
+import { Approvals } from './pages/Approvals.tsx';
 import { Waybills } from './pages/Waybills.tsx';
 import { Attention } from './pages/Attention.tsx';
 import { Alerts } from './pages/Alerts.tsx';
@@ -36,6 +37,7 @@ export function App() {
         : route === 'home' ? <Home />
         : route === 'documents' ? <Documents />
         : route === 'document' ? <DocumentDetail id={documentIdFromHash(here)} />
+        : route === 'approvals' ? <Approvals />
         : route === 'waybills' ? <Waybills />
         : route === 'attention' ? <Attention />
         : route === 'alerts' ? <Alerts />
