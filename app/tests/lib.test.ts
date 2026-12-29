@@ -5,10 +5,11 @@ import assert from 'node:assert/strict';
 import { naira, shortDate, shortDateTime, qty, daysBetween, lagosDay, plural } from '../src/lib/fmt.ts';
 import { parseRoute, hrefFor, documentHref, documentIdFromHash } from '../src/lib/route.ts';
 import { NAV, allowed, can, canWrite, documentActions, visibleNav } from '../src/lib/caps.ts';
-import { parseSession, parseBanner, parseDashboard, parseDocPage, parseWaybillPage, parseAttention, parseAlerts, parseDocDetail, parseShareCreated, parseShareLinks } from '../src/lib/model.ts';
+import { parseSession, parseBanner, parseDashboard, parseDocPage, parseWaybillPage, parseAttention, parseAlerts, parseDocDetail, parseShareCreated, parseShareLinks, parsePendingPayments, parseOpenInvoices, parsePaymentId, parseConfirmed } from '../src/lib/model.ts';
 import type { Session } from '../src/lib/model.ts';
 import { classify, createRpc } from '../src/lib/rpc.ts';
 import { actionError, describeAttention, humanise, label, STATUS } from '../src/lib/words.ts';
+import { ALLOCATION_WORDS, checkAllocation, koboToInput, leftToPlace, nairaToKobo, spread } from '../src/lib/payments.ts';
 import { expiryFromDays, requestPdfLink, shareUrl, whatsappShare } from '../src/lib/share.ts';
 import { readConfig } from '../src/config.ts';
 
@@ -52,10 +53,12 @@ test('F4 routes: known pages, the home page, and anything else is not found', ()
 
 test('F5 who sees what: the menu follows the role, hidden means not drawn, and writing needs full access', () => {
   const owner = session({ isOwner: true, roleName: 'Owner' });
-  assert.deepEqual(visibleNav(owner).map((n) => n.route), ['home', 'documents', 'approvals', 'waybills', 'attention', 'alerts', 'settings']);
+  assert.deepEqual(visibleNav(owner).map((n) => n.route), ['home', 'documents', 'approvals', 'payments', 'waybills', 'attention', 'alerts', 'settings']);
   assert.deepEqual(visibleNav(session()).map((n) => n.route), ['home', 'documents', 'waybills', 'attention']);
   assert.deepEqual(visibleNav(session({ caps: ['settings.manage'] })).map((n) => n.route), ['home', 'documents', 'waybills', 'attention', 'settings'], 'a capability, not the title, opens Settings');
   assert.deepEqual(visibleNav(session({ caps: ['documents.approve_issue'] })).map((n) => n.route), ['home', 'documents', 'approvals', 'waybills', 'attention'], 'a person who may approve sees Approvals without being the Owner');
+  assert.deepEqual(visibleNav(session({ caps: ['payments.record_evidence'] })).map((n) => n.route), ['home', 'documents', 'payments', 'waybills', 'attention'], 'either payment capability opens Payments');
+  assert.deepEqual(visibleNav(session({ caps: ['payments.confirm'] })).map((n) => n.route), ['home', 'documents', 'payments', 'waybills', 'attention']);
   assert.equal(can(owner, 'anything.at.all'), true);
   assert.equal(can(session({ caps: ['reports.view'] }), 'reports.view'), true);
   assert.equal(can(session({ caps: ['reports.view'] }), 'reports.export'), false);
@@ -324,4 +327,61 @@ test('K6 the PDF link call: sends the bearer and id, accepts only an https link,
   for (const [status, kind] of kinds) assert.deepEqual(await requestPdfLink({ ...base, fetchFn: make(status, { error: 'x' }) }), { ok: false, kind }, String(status));
   const down = (async () => { throw new TypeError('network'); }) as unknown as typeof fetch;
   assert.deepEqual(await requestPdfLink({ ...base, fetchFn: down }), { ok: false, kind: 'error' });
+});
+
+test('K7 naira typed by a person becomes whole kobo exactly, and anything odd is refused', () => {
+  const ok: Array<[string, string]> = [['1500', '150000'], ['1,500.5', '150050'], ['0.5', '50'], ['\u20A6 2,000', '200000'], ['0', '0'], ['0.05', '5'], ['  12  ', '1200'], ['10000000000', '1000000000000'], ['1,000,000.99', '100000099']];
+  for (const [text, want] of ok) assert.equal(nairaToKobo(text), want, text);
+  for (const bad of ['', ' ', '-5', '+5', '1e3', '1.234', 'abc', '1.', '.5', '10000000000.01', '99999999999999', '1 000', '\u0661\u0662', '1,5,0', '1,50', '12,34,567', ',500', '500,', '1,0000', 'NaN', '0x10']) assert.equal(nairaToKobo(bad), null, bad);
+});
+
+test('K8 kobo back to input text, and the leftover to place is signed', () => {
+  for (const [kobo, want] of [['150050', '1500.50'], ['150000', '1500'], ['5', '0.05'], ['50', '0.50'], ['0', '0'], ['100', '1'], ['123456789', '1234567.89'], ['x', ''], ['-5', '']] as const) assert.equal(koboToInput(kobo), want, kobo);
+  assert.equal(leftToPlace('1000', [{ invoiceId: 'a', cash: '400', wht: '0' }, { invoiceId: 'b', cash: '600', wht: '50' }]), '0');
+  assert.equal(leftToPlace('1000', [{ invoiceId: 'a', cash: '1200', wht: '0' }]), '-200');
+  assert.equal(leftToPlace('1000', []), '1000');
+});
+
+test('K9 spreading a payment over invoices: oldest first, never above a balance, the remainder is reported, no floating point', () => {
+  const inv = [{ invoiceId: 'a', balance: '300' }, { invoiceId: 'b', balance: '500' }, { invoiceId: 'c', balance: '200' }];
+  assert.deepEqual(spread('600', inv), { rows: [{ invoiceId: 'a', cash: '300', wht: '0' }, { invoiceId: 'b', cash: '300', wht: '0' }], left: '0' });
+  assert.deepEqual(spread('1200', inv).left, '200'); assert.equal(spread('1200', inv).rows.length, 3);
+  assert.deepEqual(spread('0', inv), { rows: [], left: '0' });
+  assert.deepEqual(spread('100', [{ invoiceId: 'z', balance: '0' }, { invoiceId: 'a', balance: '300' }]), { rows: [{ invoiceId: 'a', cash: '100', wht: '0' }], left: '0' });
+  assert.deepEqual(spread('100', []), { rows: [], left: '100' });
+  const big = spread('1000000000000', [{ invoiceId: 'a', balance: '999999999999999' }]);
+  assert.deepEqual(big, { rows: [{ invoiceId: 'a', cash: '1000000000000', wht: '0' }], left: '0' }, 'amounts above 2^53 stay exact');
+  assert.equal(spread('9007199254740993', [{ invoiceId: 'a', balance: '9007199254740993' }]).rows[0]!.cash, '9007199254740993');
+});
+
+test('K10 allocation check: every rule the server enforces is caught first', () => {
+  const inv = [{ invoiceId: 'a', balance: '300' }, { invoiceId: 'b', balance: '500' }];
+  const row = (invoiceId: string, cash: string, wht = '0') => ({ invoiceId, cash, wht });
+  assert.equal(checkAllocation('600', [row('a', '300'), row('b', '300')], inv), null);
+  assert.equal(checkAllocation('250', [row('a', '250', '50')], inv), null, 'tax withheld counts against the balance but is not part of the cash');
+  assert.equal(checkAllocation('600', [], inv), 'EMPTY');
+  assert.equal(checkAllocation('600', [row('a', '300'), row('a', '300')], inv), 'DUPLICATE');
+  assert.equal(checkAllocation('600', [row('q', '600')], inv), 'UNKNOWN_INVOICE');
+  assert.equal(checkAllocation('600', [row('a', '0'), row('b', '600')], inv), 'ZERO_ROW');
+  assert.equal(checkAllocation('301', [row('a', '301')], inv), 'OVER_BALANCE');
+  assert.equal(checkAllocation('300', [row('a', '300', '1')], inv), 'OVER_BALANCE', 'cash plus tax may not pass the balance');
+  assert.equal(checkAllocation('600', [row('a', '300'), row('b', '200')], inv), 'SUM_SHORT');
+  assert.equal(checkAllocation('500', [row('a', '300'), row('b', '300')], inv), 'SUM_OVER');
+  for (const code of ['EMPTY', 'DUPLICATE', 'UNKNOWN_INVOICE', 'ZERO_ROW', 'OVER_BALANCE', 'SUM_SHORT', 'SUM_OVER'] as const) assert.ok(ALLOCATION_WORDS[code].length > 10, code);
+});
+
+test('K11 payment answers from the server are checked before the app uses them', () => {
+  const id = '99999999-9999-4999-8999-999999999991';
+  const row = { payment_id: id, customer: { id: 'c1', name: 'Adaeze' }, amount: '100050', method: 'transfer', paid_on: '2026-12-20', reference: null, recorded_by_name: 'Tunde', recorded_at: '2026-12-21T09:00:00Z', mine: false };
+  assert.deepEqual(parsePendingPayments({ total: 1, limit: 20, offset: 0, items: [row] })?.items[0], { paymentId: id, customerId: 'c1', customer: 'Adaeze', amount: '100050', method: 'transfer', paidOn: '2026-12-20', reference: null, recordedBy: 'Tunde', recordedAt: '2026-12-21T09:00:00Z', mine: false });
+  for (const bad of [{ ...row, amount: 100050 }, { ...row, amount: '-5' }, { ...row, mine: 'no' }, { ...row, customer: null }, { ...row, paid_on: undefined }, { ...row, reference: 5 }]) assert.equal(parsePendingPayments({ total: 1, limit: 20, offset: 0, items: [bad] }), null);
+  assert.equal(parsePendingPayments({ total: 0, limit: 20, offset: 0, items: [] })?.items.length, 0);
+  const inv = { invoice_id: id, number: 'INV-1', issue_date: '2026-12-01', due_date: null, total: '500', balance: '300', overdue: false };
+  assert.deepEqual(parseOpenInvoices([inv]), [{ invoiceId: id, number: 'INV-1', issueDate: '2026-12-01', dueDate: null, total: '500', balance: '300', overdue: false }]);
+  assert.deepEqual(parseOpenInvoices([]), []);
+  for (const bad of [null, {}, [{ ...inv, balance: 300 }], [{ ...inv, balance: '-1' }], [{ ...inv, overdue: 'x' }], [{ ...inv, invoice_id: undefined }], ['x']]) assert.equal(parseOpenInvoices(bad), null);
+  const hexId = 'abcdef12-3456-4789-8abc-def012345678';
+  assert.equal(parsePaymentId(id), id); for (const bad of [null, 5, 'nope', hexId.toUpperCase(), `${id} `]) assert.equal(parsePaymentId(bad), null);
+  assert.deepEqual(parseConfirmed({ payment_id: id, receipt_id: id, receipt_number: 'RCP-2026-0001', already_confirmed: true }), { paymentId: id, receiptId: id, receiptNumber: 'RCP-2026-0001', already: true });
+  for (const bad of [null, {}, { payment_id: id, receipt_id: id, receipt_number: 5, already_confirmed: false }, { payment_id: id, receipt_id: id, receipt_number: 'R', already_confirmed: 'no' }]) assert.equal(parseConfirmed(bad), null);
 });
