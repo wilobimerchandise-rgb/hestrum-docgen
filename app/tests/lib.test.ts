@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { naira, shortDate, shortDateTime, qty, daysBetween, lagosDay, plural } from '../src/lib/fmt.ts';
 import { parseRoute, hrefFor, documentHref, documentIdFromHash } from '../src/lib/route.ts';
 import { NAV, allowed, can, canWrite, documentActions, visibleNav } from '../src/lib/caps.ts';
-import { parseSession, parseBanner, parseDashboard, parseDocPage, parseWaybillPage, parseAttention, parseAlerts, parseDocDetail, parseShareCreated, parseShareLinks, parsePendingPayments, parseOpenInvoices, parsePaymentId, parseConfirmed } from '../src/lib/model.ts';
+import { parseSession, parseBanner, parseDashboard, parseDocPage, parseWaybillPage, parseAttention, parseAlerts, parseDocDetail, parseShareCreated, parseShareLinks, parseCustomerHits, parsePendingPayments, parseOpenInvoices, parsePaymentId, parseConfirmed } from '../src/lib/model.ts';
 import type { Session } from '../src/lib/model.ts';
 import { classify, createRpc } from '../src/lib/rpc.ts';
 import { actionError, describeAttention, humanise, label, STATUS } from '../src/lib/words.ts';
@@ -384,4 +384,12 @@ test('K11 payment answers from the server are checked before the app uses them',
   assert.equal(parsePaymentId(id), id); for (const bad of [null, 5, 'nope', hexId.toUpperCase(), `${id} `]) assert.equal(parsePaymentId(bad), null);
   assert.deepEqual(parseConfirmed({ payment_id: id, receipt_id: id, receipt_number: 'RCP-2026-0001', already_confirmed: true }), { paymentId: id, receiptId: id, receiptNumber: 'RCP-2026-0001', already: true });
   for (const bad of [null, {}, { payment_id: id, receipt_id: id, receipt_number: 5, already_confirmed: false }, { payment_id: id, receipt_id: id, receipt_number: 'R', already_confirmed: 'no' }]) assert.equal(parseConfirmed(bad), null);
+});
+
+test('K12 customer search rows keep only the name and phone, and bad rows are refused', () => {
+  const row = { id: 'c1', name: 'Adaeze', billing_address: 'x', contact_person: null, phone: '0803', email: null };
+  assert.deepEqual(parseCustomerHits([row]), [{ id: 'c1', name: 'Adaeze', phone: '0803' }]);
+  assert.deepEqual(parseCustomerHits([{ ...row, phone: null }]), [{ id: 'c1', name: 'Adaeze', phone: null }]);
+  assert.deepEqual(parseCustomerHits([]), []);
+  for (const bad of [null, {}, [{ ...row, id: 5 }], [{ ...row, name: null }], [{ ...row, phone: 803 }], ['x']]) assert.equal(parseCustomerHits(bad), null);
 });
