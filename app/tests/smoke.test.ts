@@ -39,12 +39,12 @@ after(async () => { await browser.close(); server.closeAllConnections(); await n
 interface Cloud {
   owner: boolean; caps: string[]; mode: 'full' | 'read_only' | 'blocked'; bannerShow: boolean; graceEnds: string | null; sessionStatus: number;
   docs: Array<Record<string, unknown>>; waybills: Array<Record<string, unknown>>; attention: Array<Record<string, unknown>>; alerts: Array<Record<string, unknown>>;
-  details: Record<string, unknown>; detailFails: number; actionFail: string | null; links: Array<Record<string, unknown>>; pdfStatus: number; listFails: number; listStatus: number; offline: boolean; log: string[]; args: Array<{ fn: string; a: Record<string, unknown> }>;
+  details: Record<string, unknown>; detailFails: number; actionFail: string | null; confirmFail: string | null; pending: Array<Record<string, unknown>>; openInvoices: Array<Record<string, unknown>>; links: Array<Record<string, unknown>>; pdfStatus: number; listFails: number; listStatus: number; offline: boolean; log: string[]; args: Array<{ fn: string; a: Record<string, unknown> }>;
 }
 const doc = (i: number, over: Record<string, unknown> = {}) => ({ id: `d${i}`, doc_type: 'invoice', number: `INV-2026-${String(i).padStart(4, '0')}`, status: 'issued', customer: { id: 'c', name: `Customer ${i}` },
   issue_date: '2026-12-01', due_date: '2026-12-15', total: String(150000 * i), balance: String(50000 * i), payment_state: 'partially_paid', overdue: false, po_reference: null, created_by_name: 'Ada', ...over });
 const newCloud = (over: Partial<Cloud> = {}): Cloud => ({ owner: true, caps: ['reports.view'], mode: 'full', bannerShow: false, graceEnds: null, sessionStatus: 200,
-  docs: [doc(1), doc(2, { overdue: true })], waybills: [], attention: [], alerts: [], details: {}, detailFails: 0, actionFail: null, links: [], pdfStatus: 200, listFails: 0, listStatus: 400, offline: false, log: [], args: [], ...over });
+  docs: [doc(1), doc(2, { overdue: true })], waybills: [], attention: [], alerts: [], details: {}, detailFails: 0, actionFail: null, confirmFail: null, pending: [], openInvoices: [], links: [], pdfStatus: 200, listFails: 0, listStatus: 400, offline: false, log: [], args: [], ...over });
 
 const json = (route: Route, body: unknown, status = 200) => route.fulfill({ status, headers: { ...CORS, 'content-type': 'application/json' }, body: JSON.stringify(body) });
 const tokenAnswer = () => ({ access_token: TOKEN, refresh_token: 'refresh-1', expires_in: 3600, user: { factors: [{ id: FACTOR, factor_type: 'totp', status: 'verified' }] } });
@@ -90,6 +90,14 @@ async function open(c: Cloud, width = 375): Promise<{ ctx: BrowserContext; page:
     if (['submit_document', 'approve_and_issue', 'return_document', 'void_document', 'create_share_link', 'revoke_share_link'].includes(fn) && c.actionFail !== null) {
       await json(route, { code: 'P0001', message: c.actionFail }, 400); return;
     }
+    if (fn === 'list_pending_payments') { await json(route, { total: c.pending.length, limit: Number(a.p_limit), offset: Number(a.p_offset), items: c.pending.slice(Number(a.p_offset), Number(a.p_offset) + Number(a.p_limit)) }); return; }
+    if (fn === 'list_open_invoices') { await json(route, c.openInvoices); return; }
+    if (fn === 'record_payment') { await json(route, '77777777-7777-4777-8777-777777777777'); return; }
+    if (fn === 'confirm_payment') {
+      if (c.confirmFail !== null) { await json(route, { code: 'P0001', message: c.confirmFail }, 400); return; }
+      c.pending = c.pending.filter((x) => x.payment_id !== a.p_payment_id);
+      await json(route, { payment_id: a.p_payment_id, receipt_id: '88888888-8888-4888-8888-888888888888', receipt_number: 'RCP-2026-0001', stamp: 'PAID', applied: [], already_confirmed: false }); return;
+    }
     if (fn === 'submit_document' || fn === 'return_document' || fn === 'void_document') { await route.fulfill({ status: 204, headers: CORS }); return; }
     if (fn === 'approve_and_issue') { await json(route, 'INV-2026-0001'); return; }
     if (fn === 'list_share_links') { await json(route, c.links); return; }
@@ -122,7 +130,7 @@ test('A1 the Owner signs in with the code, sees all six menu items and the Home 
   const c = newCloud(); const { ctx, page } = await open(c);
   try {
     await signIn(page);
-    assert.deepEqual(await menu(page), ['Home', 'Documents', 'Approvals', 'Waybills', 'Needs attention', 'Alerts', 'Settings']);
+    assert.deepEqual(await menu(page), ['Home', 'Documents', 'Approvals', 'Payments', 'Waybills', 'Needs attention', 'Alerts', 'Settings']);
     await page.waitForSelector('.tiles');
     const t = await text(page);
     for (const want of ['₦250,000.00', '₦10,500.00', '3 open invoices', '1 invoice past the due date', '22 Dec 2026']) assert.ok(t.includes(want), want);
@@ -611,4 +619,154 @@ test('A21 Approvals: lists only documents waiting, Approve and Return work from 
     await s.page.waitForSelector('text=You do not have access to this page.');
     assert.equal(staff.args.some((x) => x.fn === 'list_documents'), false, 'the server is not even asked');
   } finally { await s.ctx.close(); }
+});
+
+const OPEN = [
+  { invoice_id: ID1, number: 'INV-2026-0001', issue_date: '2026-12-01', due_date: '2026-12-15', total: '4568750', balance: '3568750', overdue: true },
+  { invoice_id: ID2, number: 'INV-2026-0002', issue_date: '2026-12-10', due_date: '2027-01-20', total: '200000', balance: '200000', overdue: false },
+];
+const PENDING = (over: Record<string, unknown> = {}) => ({ payment_id: '99999999-9999-4999-8999-999999999991', customer: { id: 'c1', name: 'Adaeze Okafor Ventures' }, amount: '100050', method: 'transfer',
+  paid_on: '2026-12-20', reference: 'REF-123', recorded_by_name: 'Tunde Ojo', recorded_at: '2026-12-21T09:00:00Z', mine: false, ...over });
+
+test('A22 record a payment from an invoice: the amount is read as naira, the split is checked before sending, record then confirm go in order, and a failed confirm can be retried without recording twice', async () => {
+  const c = newCloud({ details: { [ID1]: detailBase() }, openInvoices: OPEN, confirmFail: 'FOUR_EYES' }); const { ctx, page } = await open(c);
+  const calls = (fn: string) => c.args.filter((x) => x.fn === fn).map((x) => x.a);
+  try {
+    await signIn(page);
+    await page.evaluate((x) => { window.location.hash = `#/documents/${x}`; }, ID1);
+    await page.getByRole('button', { name: 'Record a payment' }).click();
+    const dlg = page.getByRole('dialog'); await dlg.getByLabel('Amount received').waitFor();
+    assert.deepEqual(calls('list_open_invoices'), [{ p_customer_id: 'c1' }]);
+    assert.equal(await dlg.getByRole('button', { name: 'Confirm payment' }).isDisabled(), true, 'no amount, no button');
+    await dlg.getByLabel('Amount received').fill('abc');
+    await dlg.getByText('This is not an amount of money.').waitFor();
+    await dlg.getByLabel('Amount received').fill('40000');
+    await dlg.getByText('That is ₦40,000.00.').waitFor();
+    await dlg.getByRole('button', { name: /Fill in automatically/ }).click();
+    assert.equal(await dlg.locator('#pay-cash-0').inputValue(), '35687.50');
+    assert.equal(await dlg.locator('#pay-cash-1').inputValue(), '2000');
+    await dlg.getByText('The amounts given to invoices are less than the payment.').waitFor();
+    await dlg.getByLabel('How did you check the money?').fill('Seen in the bank statement');
+    assert.equal(await dlg.getByRole('button', { name: 'Confirm payment' }).isDisabled(), true, 'a split that does not add up cannot be sent');
+    await dlg.getByLabel('Amount received').fill('1,000.50');
+    await dlg.getByRole('button', { name: /Fill in automatically/ }).click();
+    assert.equal(await dlg.locator('#pay-cash-0').inputValue(), '1000.50'); assert.equal(await dlg.locator('#pay-cash-1').inputValue(), '');
+    await dlg.getByText('Everything is placed: ₦1,000.50 goes to 1 invoice.').waitFor();
+    await dlg.getByRole('button', { name: 'Confirm payment' }).click();
+    await dlg.getByText('The payment was recorded and is waiting, but it could not be confirmed.').waitFor();
+    assert.ok((await dlg.innerText()).includes('You cannot confirm a payment you recorded yourself'));
+    assert.equal(await dlg.getByLabel('Amount received').isDisabled(), true, 'the recorded amount cannot be changed any more');
+    assert.equal(calls('record_payment').length, 1);
+    const rec = calls('record_payment')[0] as Record<string, unknown>;
+    assert.match(String(rec.p_key), /^[0-9a-f-]{36}$/);
+    assert.deepEqual({ ...rec, p_key: 'k' }, { p_key: 'k', p_customer_id: 'c1', p_amount_kobo: '100050', p_method: 'transfer', p_paid_on: lagosDay(Date.now()), p_reference: null, p_evidence_path: null });
+    c.confirmFail = null;
+    await dlg.getByRole('button', { name: 'Confirm payment' }).click();
+    await page.waitForSelector('text=Payment of ₦1,000.50 confirmed. Receipt RCP-2026-0001 was issued.');
+    assert.equal(calls('record_payment').length, 1, 'the retry did not record the money twice');
+    assert.deepEqual(calls('confirm_payment').map((x) => x.p_payment_id), ['77777777-7777-4777-8777-777777777777', '77777777-7777-4777-8777-777777777777']);
+    assert.deepEqual(calls('confirm_payment')[1], { p_payment_id: '77777777-7777-4777-8777-777777777777', p_allocations: [{ invoice_id: ID1, cash_kobo: '100050', wht_kobo: '0' }], p_note: 'Seen in the bank statement' });
+  } finally { await ctx.close(); }
+});
+
+test('A23 who gets which payment control: an evidence recorder records without confirming; read-only mode and unrelated roles get nothing; tax withheld is sent as kobo', async () => {
+  const issued = detailBase();
+  const rec = newCloud({ owner: false, caps: ['payments.record_evidence'], details: { [ID1]: issued }, openInvoices: OPEN }); const a = await open(rec);
+  try {
+    await signIn(a.page);
+    await a.page.evaluate((x) => { window.location.hash = `#/documents/${x}`; }, ID1);
+    await a.page.getByRole('button', { name: 'Record a payment' }).click();
+    const dlg = a.page.getByRole('dialog'); await dlg.getByLabel('Amount received').waitFor();
+    assert.equal(await dlg.getByLabel(/I have checked the money/).count(), 0, 'only the Owner can confirm at once');
+    assert.equal(await dlg.getByText('How did you check the money?').count(), 0);
+    await dlg.getByLabel('Amount received').fill('500');
+    await dlg.getByLabel('Bank reference').fill('REF-9');
+    await dlg.getByLabel('How it was paid').selectOption('cash');
+    await dlg.getByRole('button', { name: 'Record payment' }).click();
+    await a.page.waitForSelector('text=Payment of ₦500.00 recorded. It waits for the Owner to confirm.');
+    assert.equal(rec.args.some((x) => x.fn === 'confirm_payment'), false);
+    const r = rec.args.find((x) => x.fn === 'record_payment')?.a as Record<string, unknown>;
+    assert.deepEqual([r.p_amount_kobo, r.p_method, r.p_reference], ['50000', 'cash', 'REF-9']);
+  } finally { await a.ctx.close(); }
+  const none = newCloud({ owner: false, caps: [], details: { [ID1]: issued } }); const b = await open(none);
+  try {
+    await signIn(b.page);
+    await b.page.evaluate((x) => { window.location.hash = `#/documents/${x}`; }, ID1);
+    await b.page.waitForSelector('.timeline');
+    assert.equal(await b.page.getByRole('button', { name: 'Record a payment' }).count(), 0);
+    assert.equal((await menu(b.page)).includes('Payments'), false);
+  } finally { await b.ctx.close(); }
+  const ro = newCloud({ mode: 'read_only', details: { [ID1]: issued } }); const r2 = await open(ro);
+  try {
+    await signIn(r2.page);
+    await r2.page.evaluate((x) => { window.location.hash = `#/documents/${x}`; }, ID1);
+    await r2.page.waitForSelector('.timeline');
+    assert.equal(await r2.page.getByRole('button', { name: 'Record a payment' }).count(), 0, 'no writing in read-only mode');
+  } finally { await r2.ctx.close(); }
+  const own = newCloud({ details: { [ID1]: issued }, openInvoices: OPEN }); const o = await open(own);
+  try {
+    await signIn(o.page);
+    await o.page.evaluate((x) => { window.location.hash = `#/documents/${x}`; }, ID1);
+    await o.page.getByRole('button', { name: 'Record a payment' }).click();
+    const dlg = o.page.getByRole('dialog'); await dlg.getByLabel('Amount received').fill('949.75');
+    await dlg.getByRole('button', { name: /Fill in automatically/ }).click();
+    await dlg.locator('#pay-wht-0').fill('50.25'); await dlg.locator('#pay-cash-0').fill('949.75');
+    await dlg.getByLabel('How did you check the money?').fill('Statement');
+    await dlg.getByRole('button', { name: 'Confirm payment' }).click();
+    await o.page.waitForSelector('text=confirmed. Receipt RCP-2026-0001 was issued.');
+    assert.deepEqual((own.args.find((x) => x.fn === 'confirm_payment')?.a as Record<string, unknown>).p_allocations, [{ invoice_id: ID1, cash_kobo: '94975', wht_kobo: '5025' }]);
+  } finally { await o.ctx.close(); }
+});
+
+test('A24 Payments page: waiting payments with their facts; the Owner confirms one and the list refreshes; recorders and read-only users cannot confirm', async () => {
+  const P1 = '99999999-9999-4999-8999-999999999991'; const P2 = '99999999-9999-4999-8999-999999999992';
+  const c = newCloud({ pending: [PENDING(), PENDING({ payment_id: P2, amount: '250000', reference: null, mine: true })], openInvoices: OPEN }); const { ctx, page } = await open(c);
+  try {
+    await signIn(page);
+    await page.getByRole('link', { name: 'Payments' }).click();
+    await page.waitForSelector('text=2 payments wait to be confirmed.');
+    assert.deepEqual(c.args.find((x) => x.fn === 'list_pending_payments')?.a, { p_limit: 20, p_offset: 0 });
+    const t = await text(page);
+    for (const want of ['₦1,000.50', '₦2,500.00', 'Adaeze Okafor Ventures', 'Bank transfer', 'paid 20 Dec 2026', 'reference REF-123', 'by Tunde Ojo']) assert.ok(t.includes(want), want);
+    await page.getByRole('button', { name: 'Confirm ₦1,000.50 from Adaeze Okafor Ventures' }).click();
+    const dlg = page.getByRole('dialog'); await dlg.getByText('Cash to this invoice').first().waitFor();
+    assert.ok((await dlg.innerText()).includes('Amount') && (await dlg.innerText()).includes('₦1,000.50'));
+    assert.equal(await dlg.getByLabel('Amount received').count(), 0, 'the amount of a recorded payment cannot be edited');
+    await dlg.getByRole('button', { name: /Fill in automatically/ }).click();
+    await dlg.getByLabel('How did you check the money?').fill('Bank app alert');
+    await dlg.getByRole('button', { name: 'Confirm payment' }).click();
+    await page.waitForSelector('text=Payment of ₦1,000.50 confirmed. Receipt RCP-2026-0001 was issued.');
+    await page.waitForSelector('text=1 payment waits to be confirmed.');
+    assert.deepEqual(c.args.find((x) => x.fn === 'confirm_payment')?.a, { p_payment_id: P1, p_allocations: [{ invoice_id: ID1, cash_kobo: '100050', wht_kobo: '0' }], p_note: 'Bank app alert' });
+    assert.equal(c.args.some((x) => x.fn === 'record_payment'), false, 'confirming does not record again');
+  } finally { await ctx.close(); }
+  const rec = newCloud({ owner: false, caps: ['payments.record_evidence'], pending: [PENDING({ mine: true })] }); const r = await open(rec);
+  try {
+    await signIn(r.page);
+    await r.page.evaluate(() => { window.location.hash = '#/payments'; });
+    await r.page.waitForSelector('text=Waiting for the Owner to confirm.');
+    assert.equal(await r.page.getByRole('button', { name: /^Confirm/ }).count(), 0);
+  } finally { await r.ctx.close(); }
+  const conf = newCloud({ owner: false, caps: ['payments.confirm'], pending: [PENDING({ mine: true })] }); const f = await open(conf);
+  try {
+    await signIn(f.page);
+    await f.page.evaluate(() => { window.location.hash = '#/payments'; });
+    await f.page.waitForSelector('text=You recorded this one. Another approver or the Owner must confirm it.');
+    assert.equal(await f.page.getByRole('button', { name: /^Confirm/ }).count(), 0, 'four-eyes: not offered for your own record');
+  } finally { await f.ctx.close(); }
+  const ro = newCloud({ mode: 'read_only', pending: [PENDING()] }); const q = await open(ro);
+  try {
+    await signIn(q.page);
+    await q.page.evaluate(() => { window.location.hash = '#/payments'; });
+    await q.page.waitForSelector('text=1 payment waits to be confirmed.');
+    assert.equal(await q.page.getByRole('button', { name: /^Confirm/ }).count(), 0, 'read-only mode cannot confirm');
+    await q.page.waitForSelector('text=Confirming is switched off while your subscription is read-only.');
+  } finally { await q.ctx.close(); }
+  const empty = newCloud({ owner: false, caps: [] }); const e = await open(empty);
+  try {
+    await signIn(e.page);
+    await e.page.evaluate(() => { window.location.hash = '#/payments'; });
+    await e.page.waitForSelector('text=You do not have access to this page.');
+    assert.equal(empty.args.some((x) => x.fn === 'list_pending_payments'), false);
+  } finally { await e.ctx.close(); }
 });
