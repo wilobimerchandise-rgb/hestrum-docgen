@@ -13,6 +13,21 @@ export interface WaybillRow { id: string; number: string | null; status: string;
 export interface Attention { id: string; userName: string; kind: string; status: string; code: string | null; documentId: string | null; receivedAt: string; }
 export interface Alert { id: string; kind: string; createdAt: string; read: boolean; facts: Array<[string, string]>; }
 
+export interface DetailLine { sn: number; description: string; qty: string; unit: string; total: string; }
+export interface DetailTotals { subtotal: string | null; discount: string | null; base: string | null; vat: string | null; total: string; }
+export interface DetailPosition { settled: string; balance: string; state: string; overdue: boolean; }
+export interface DetailPayment { paymentId: string; method: string; paidOn: string | null; status: string; cash: string; wht: string; confirmedAt: string | null; }
+export interface DetailApplied { invoiceId: string; invoiceNumber: string | null; cash: string; wht: string; }
+export interface TimelineEvent { kind: string; at: string; by: string | null; detail: string | null; count: number | null; cash: string | null; wht: string | null; }
+export interface DocDetail {
+  id: string; docType: string; number: string | null; status: string; customer: string; customerId: string;
+  issueDate: string | null; dueDate: string | null; validUntil: string | null; termsDays: number | null; po: string | null; notes: string | null;
+  sourceId: string | null; sourceNumber: string | null; createdBy: string | null; issuedBy: string | null; voidReason: string | null; voidedAt: string | null;
+  vatEnabled: boolean; vatRateBp: number | null;
+  lines: DetailLine[]; totals: DetailTotals | null; position: DetailPosition | null;
+  payments: DetailPayment[]; applied: DetailApplied[]; timeline: TimelineEvent[];
+}
+
 type Rec = Record<string, unknown>;
 const rec = (v: unknown): Rec | null => (typeof v === 'object' && v !== null && !Array.isArray(v) ? (v as Rec) : null);
 const str = (v: unknown): string | null => (typeof v === 'string' ? v : null);
@@ -109,4 +124,76 @@ export function parseAlerts(v: unknown): { unread: number; items: Alert[] } | nu
     items.push({ id, kind, createdAt, read: r.read_at !== null && r.read_at !== undefined, facts: facts.slice(0, 8) });
   }
   return { unread, items };
+}
+
+const optKobo = (v: unknown): string | null | undefined => (v === null || v === undefined ? null : kobo(v) ?? undefined);
+
+/** One document for the detail screen. Anything unexpected makes the whole answer null (the screen then says it could not read it), never a half-drawn page. */
+export function parseDocDetail(v: unknown): DocDetail | null {
+  const o = rec(v); if (!o) return null;
+  const id = str(o.id); const docType = str(o.doc_type); const status = str(o.status);
+  const cust = rec(o.customer); const customer = str(cust?.name); const customerId = str(cust?.id);
+  const number = optStr(o.number); const issueDate = optStr(o.issue_date); const dueDate = optStr(o.due_date); const validUntil = optStr(o.valid_until);
+  const po = optStr(o.po_reference); const notes = optStr(o.notes); const sourceId = optStr(o.source_document_id); const sourceNumber = optStr(o.source_number);
+  const createdBy = optStr(o.created_by_name); const issuedBy = optStr(o.issued_by_name); const voidReason = optStr(o.void_reason); const voidedAt = optStr(o.voided_at);
+  const terms = o.payment_terms_days === null || o.payment_terms_days === undefined ? null : count(o.payment_terms_days);
+  const vat = rec(o.vat);
+  if (id === null || docType === null || status === null || customer === null || customerId === null || vat === null || typeof vat.enabled !== 'boolean') return null;
+  if ([number, issueDate, dueDate, validUntil, po, notes, sourceId, sourceNumber, createdBy, issuedBy, voidReason, voidedAt].some((x) => x === undefined)) return null;
+  if (o.payment_terms_days !== null && o.payment_terms_days !== undefined && terms === null) return null;
+  const rate = vat.rate_bp === null || vat.rate_bp === undefined ? null : count(vat.rate_bp);
+  if (vat.rate_bp !== null && vat.rate_bp !== undefined && rate === null) return null;
+
+  if (!Array.isArray(o.lines) || !Array.isArray(o.payments) || !Array.isArray(o.applied) || !Array.isArray(o.timeline)) return null;
+  const lines: DetailLine[] = [];
+  for (const it of o.lines) {
+    const r = rec(it); if (!r) return null;
+    const sn = count(r.sn); const description = str(r.description); const q = typeof r.qty_milli === 'string' && /^[0-9]{1,15}$/.test(r.qty_milli) ? r.qty_milli : null;
+    const unit = kobo(r.unit_kobo); const total = kobo(r.line_total);
+    if (sn === null || description === null || q === null || unit === null || total === null) return null;
+    lines.push({ sn, description, qty: q, unit, total });
+  }
+  let totals: DetailTotals | null = null;
+  if (o.totals !== null && o.totals !== undefined) {
+    const t = rec(o.totals); if (!t) return null;
+    const subtotal = optKobo(t.subtotal); const discount = optKobo(t.discount); const base = optKobo(t.base); const vatKobo = optKobo(t.vat); const total = kobo(t.total);
+    if (subtotal === undefined || discount === undefined || base === undefined || vatKobo === undefined || total === null) return null;
+    totals = { subtotal, discount, base, vat: vatKobo, total };
+  }
+  let position: DetailPosition | null = null;
+  if (o.position !== null && o.position !== undefined) {
+    const p = rec(o.position); if (!p) return null;
+    const settled = kobo(p.settled); const balance = kobo(p.balance); const state = str(p.state);
+    if (settled === null || balance === null || state === null || typeof p.overdue !== 'boolean') return null;
+    position = { settled, balance, state, overdue: p.overdue };
+  }
+  const payments: DetailPayment[] = [];
+  for (const it of o.payments) {
+    const r = rec(it); if (!r) return null;
+    const paymentId = str(r.payment_id); const method = str(r.method); const status2 = str(r.status); const cash = kobo(r.cash); const wht = kobo(r.wht);
+    const paidOn = optStr(r.paid_on); const confirmedAt = optStr(r.confirmed_at);
+    if (paymentId === null || method === null || status2 === null || cash === null || wht === null || paidOn === undefined || confirmedAt === undefined) return null;
+    payments.push({ paymentId, method, paidOn, status: status2, cash, wht, confirmedAt });
+  }
+  const applied: DetailApplied[] = [];
+  for (const it of o.applied) {
+    const r = rec(it); if (!r) return null;
+    const invoiceId = str(r.invoice_id); const invoiceNumber = optStr(r.invoice_number); const cash = kobo(r.cash); const wht = kobo(r.wht);
+    if (invoiceId === null || invoiceNumber === undefined || cash === null || wht === null) return null;
+    applied.push({ invoiceId, invoiceNumber, cash, wht });
+  }
+  const timeline: TimelineEvent[] = [];
+  for (const it of o.timeline) {
+    const r = rec(it); if (!r) return null;
+    const kind = str(r.kind); const at = str(r.at); const by = optStr(r.by_name); const detail = optStr(r.detail);
+    const n = r.count === null || r.count === undefined ? null : count(r.count); const cash = optKobo(r.cash); const wht = optKobo(r.wht);
+    if (kind === null || at === null || by === undefined || detail === undefined || cash === undefined || wht === undefined) return null;
+    if (r.count !== null && r.count !== undefined && n === null) return null;
+    timeline.push({ kind, at, by, detail, count: n, cash, wht });
+  }
+  return {
+    id, docType, number: number ?? null, status, customer, customerId, issueDate: issueDate ?? null, dueDate: dueDate ?? null, validUntil: validUntil ?? null, termsDays: terms,
+    po: po ?? null, notes: notes ?? null, sourceId: sourceId ?? null, sourceNumber: sourceNumber ?? null, createdBy: createdBy ?? null, issuedBy: issuedBy ?? null,
+    voidReason: voidReason ?? null, voidedAt: voidedAt ?? null, vatEnabled: vat.enabled, vatRateBp: rate, lines, totals, position, payments, applied, timeline,
+  };
 }
