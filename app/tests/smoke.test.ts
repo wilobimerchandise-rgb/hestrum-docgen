@@ -39,12 +39,12 @@ after(async () => { await browser.close(); server.closeAllConnections(); await n
 interface Cloud {
   owner: boolean; caps: string[]; mode: 'full' | 'read_only' | 'blocked'; bannerShow: boolean; graceEnds: string | null; sessionStatus: number;
   docs: Array<Record<string, unknown>>; waybills: Array<Record<string, unknown>>; attention: Array<Record<string, unknown>>; alerts: Array<Record<string, unknown>>;
-  listFails: number; listStatus: number; offline: boolean; log: string[]; args: Array<{ fn: string; a: Record<string, unknown> }>;
+  details: Record<string, unknown>; detailFails: number; listFails: number; listStatus: number; offline: boolean; log: string[]; args: Array<{ fn: string; a: Record<string, unknown> }>;
 }
 const doc = (i: number, over: Record<string, unknown> = {}) => ({ id: `d${i}`, doc_type: 'invoice', number: `INV-2026-${String(i).padStart(4, '0')}`, status: 'issued', customer: { id: 'c', name: `Customer ${i}` },
   issue_date: '2026-12-01', due_date: '2026-12-15', total: String(150000 * i), balance: String(50000 * i), payment_state: 'partially_paid', overdue: false, po_reference: null, created_by_name: 'Ada', ...over });
 const newCloud = (over: Partial<Cloud> = {}): Cloud => ({ owner: true, caps: ['reports.view'], mode: 'full', bannerShow: false, graceEnds: null, sessionStatus: 200,
-  docs: [doc(1), doc(2, { overdue: true })], waybills: [], attention: [], alerts: [], listFails: 0, listStatus: 400, offline: false, log: [], args: [], ...over });
+  docs: [doc(1), doc(2, { overdue: true })], waybills: [], attention: [], alerts: [], details: {}, detailFails: 0, listFails: 0, listStatus: 400, offline: false, log: [], args: [], ...over });
 
 const json = (route: Route, body: unknown, status = 200) => route.fulfill({ status, headers: { ...CORS, 'content-type': 'application/json' }, body: JSON.stringify(body) });
 const tokenAnswer = () => ({ access_token: TOKEN, refresh_token: 'refresh-1', expires_in: 3600, user: { factors: [{ id: FACTOR, factor_type: 'totp', status: 'verified' }] } });
@@ -75,6 +75,12 @@ async function open(c: Cloud, width = 375): Promise<{ ctx: BrowserContext; page:
       if (c.listFails > 0) { c.listFails--; await json(route, { code: 'P0001', message: 'LIMIT_INVALID' }, c.listStatus); return; }
       const all = fn === 'list_documents' ? c.docs : c.waybills; const off = Number(a.p_offset ?? 0); const lim = Number(a.p_limit ?? 20);
       await json(route, { total: all.length, limit: lim, offset: off, items: all.slice(off, off + lim) }); return;
+    }
+    if (fn === 'get_document_detail') {
+      if (c.detailFails > 0) { c.detailFails--; await json(route, { code: 'XX000', message: 'BOOM' }, 500); return; }
+      const d = c.details[String(a.p_id)];
+      if (d === undefined) { await json(route, { code: 'P0001', message: 'DOCUMENT_NOT_FOUND' }, 400); return; }
+      await json(route, d); return;
     }
     if (fn === 'list_sync_attention') { await json(route, c.attention); return; }
     if (fn === 'resolve_sync_intent') { c.attention = c.attention.filter((x) => x.id !== a.p_intent_id); await route.fulfill({ status: 204, headers: CORS }); return; }
@@ -306,4 +312,98 @@ test('A12 layout at 375, 768 and 1280 px: no sideways scroll, targets at least 4
 test('A13 a page with no project set up says so instead of failing silently', async () => {
   const ctx = await browser.newContext(); const page = await ctx.newPage();
   try { await page.goto(`${BASE}?unset`); await page.waitForSelector('text=This app is not set up yet.'); } finally { await ctx.close(); }
+});
+
+const ID1 = '5b1f0a52-1c1e-4d6a-8f4b-0a1b2c3d4e01';
+const ID2 = '5b1f0a52-1c1e-4d6a-8f4b-0a1b2c3d4e02';
+const ID3 = '5b1f0a52-1c1e-4d6a-8f4b-0a1b2c3d4e03';
+const ID4 = '5b1f0a52-1c1e-4d6a-8f4b-0a1b2c3d4e04';
+const detailBase = (over: Record<string, unknown> = {}) => ({
+  id: ID1, doc_type: 'invoice', number: 'INV-2026-0001', status: 'issued', customer: { id: 'c1', name: 'Adaeze Okafor Ventures' }, issue_date: '2026-12-01', due_date: '2026-12-15',
+  valid_until: null, payment_terms_days: 14, po_reference: 'PO-77', notes: 'Pay by transfer', source_document_id: null, source_number: null, created_by_name: 'Sade Bello', issued_by_name: 'Ngozi Eze',
+  void_reason: null, voided_at: null, created_at: '2026-12-01T08:00:00Z', updated_at: '2026-12-01T08:00:00Z', vat: { enabled: true, rate_bp: 750 },
+  lines: [{ sn: 1, description: 'Cement 50kg', qty_milli: '2500', unit_kobo: '1500000', line_total: '3750000' }, { sn: 2, description: 'Delivery', qty_milli: '1000', unit_kobo: '500000', line_total: '500000' }],
+  totals: { subtotal: '4250000', discount: '0', base: '4250000', vat: '318750', total: '4568750' },
+  position: { settled: '1000000', balance: '3568750', state: 'partially_paid', overdue: true },
+  payments: [{ payment_id: 'p1', method: 'transfer', paid_on: '2026-12-05', status: 'confirmed', cash: '1000000', wht: '0', confirmed_at: '2026-12-05T10:30:00Z' }], applied: [],
+  timeline: [
+    { kind: 'created', at: '2026-12-01T08:00:00Z', by_name: 'Sade Bello', detail: null, count: null, cash: null, wht: null },
+    { kind: 'submitted', at: '2026-12-01T08:05:00Z', by_name: 'Sade Bello', detail: null, count: null, cash: null, wht: null },
+    { kind: 'issued', at: '2026-12-01T09:00:00Z', by_name: 'Ngozi Eze', detail: null, count: null, cash: null, wht: null },
+    { kind: 'customer_viewed', at: '2026-12-02T10:00:00Z', by_name: null, detail: null, count: 3, cash: null, wht: null },
+    { kind: 'payment_confirmed', at: '2026-12-05T10:30:00Z', by_name: 'Ngozi Eze', detail: null, count: null, cash: '1000000', wht: '0' },
+  ], ...over });
+
+test('A14 from the list, View details opens one document: lines, totals in naira, balance, payments and the history in order', async () => {
+  const c = newCloud({ docs: [doc(1, { id: ID1 })], details: { [ID1]: detailBase() } }); const { ctx, page } = await open(c);
+  try {
+    await signIn(page);
+    await page.evaluate(() => { window.location.hash = '#/documents'; });
+    await page.getByRole('link', { name: /View details of Invoice INV-2026-0001/ }).click();
+    await page.waitForSelector('h1:has-text("Invoice INV-2026-0001")');
+    await page.waitForSelector('.timeline');
+    assert.equal(await page.evaluate(() => window.location.hash), `#/documents/${ID1}`);
+    const t = await text(page);
+    for (const want of ['Adaeze Okafor Ventures', '1 Dec 2026', '15 Dec 2026', '14 days', 'PO-77', 'Sade Bello', 'Cement 50kg', '2.5 × ₦15,000.00', '₦37,500.00', '₦5,000.00',
+      'Subtotal', '₦42,500.00', 'VAT (7.5%)', '₦3,187.50', '₦45,687.50', 'Paid so far', '₦10,000.00', '₦35,687.50', 'Part paid', 'Overdue', 'Bank transfer', 'Confirmed', 'Pay by transfer']) {
+      assert.ok(t.includes(want), want);
+    }
+    const history = await page.locator('.timeline li strong').allInnerTexts();
+    assert.deepEqual(history, ['Created', 'Submitted for approval', 'Approved and issued', 'Opened by the customer', 'Payment confirmed']);
+    assert.ok((await page.locator('.timeline').innerText()).includes('Opened 3 times'));
+    assert.ok((await page.locator('.timeline').innerText()).includes('₦10,000.00 received'));
+    assert.equal(await page.locator('a[aria-current="page"]').innerText(), 'Documents');
+    assert.equal(await page.evaluate(() => document.activeElement?.tagName), 'H1');
+    assert.equal(c.args.filter((x) => x.fn === 'get_document_detail').length, 1);
+    assert.deepEqual(c.args.find((x) => x.fn === 'get_document_detail')?.a, { p_id: ID1 });
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth), true, 'no sideways scroll at 375 px');
+    await page.getByRole('link', { name: /All documents/ }).click();
+    await page.waitForSelector('h1:has-text("Documents")');
+  } finally { await ctx.close(); }
+});
+
+test('A15 a document that does not exist or cannot be seen says so; an address that is not an id is page not found; neither calls the wrong thing', async () => {
+  const c = newCloud(); const { ctx, page } = await open(c);
+  try {
+    await signIn(page);
+    await page.evaluate((id) => { window.location.hash = `#/documents/${id}`; }, ID2);
+    await page.waitForSelector('text=This document does not exist, or you cannot see it.');
+    await page.evaluate(() => { window.location.hash = '#/documents/123'; });
+    await page.waitForSelector('text=Page not found');
+    await page.evaluate(() => { window.location.hash = '#/documents/5B1F0A52-1C1E-4D6A-8F4B-0A1B2C3D4E01'; });
+    await page.waitForSelector('text=Page not found');
+    assert.deepEqual(c.args.filter((x) => x.fn === 'get_document_detail').map((x) => x.a.p_id), [ID2]);
+  } finally { await ctx.close(); }
+});
+
+test('A16 detail states: a failed call shows Retry and recovers; offline says so; a void invoice, a receipt and an unpriced draft all draw without breaking', async () => {
+  const voidDoc = detailBase({ id: ID2, status: 'void', void_reason: 'Issued by mistake', voided_at: '2026-12-03T09:00:00Z', position: { settled: '0', balance: '4568750', state: 'void', overdue: false }, payments: [] });
+  const receipt = detailBase({ id: ID3, doc_type: 'receipt', number: 'RCT-2026-0001', lines: [], vat: { enabled: false, rate_bp: null }, position: null, payments: [], po_reference: null, notes: null,
+    totals: { subtotal: null, discount: null, base: null, vat: null, total: '1000000' }, applied: [{ invoice_id: ID1, invoice_number: 'INV-2026-0001', cash: '1000000', wht: '0' }], timeline: [] });
+  const draft = detailBase({ id: ID4, status: 'draft', number: null, issue_date: null, due_date: null, lines: [], totals: null, position: null, payments: [],
+    timeline: [{ kind: 'created', at: '2026-12-01T08:00:00Z', by_name: 'Sade Bello', detail: null, count: null, cash: null, wht: null }] });
+  const c = newCloud({ details: { [ID1]: detailBase(), [ID2]: voidDoc, [ID3]: receipt, [ID4]: draft }, detailFails: 1 }); const { ctx, page } = await open(c);
+  try {
+    await signIn(page);
+    await page.evaluate((id) => { window.location.hash = `#/documents/${id}`; }, ID1);
+    await page.waitForSelector('text=Could not load this');
+    await page.getByRole('button', { name: 'Retry' }).click();
+    await page.waitForSelector('h1:has-text("Invoice INV-2026-0001")');
+    await page.evaluate((id) => { window.location.hash = `#/documents/${id}`; }, ID2);
+    await page.waitForSelector('text=Issued by mistake');
+    assert.ok((await text(page)).includes('Void.'));
+    await page.evaluate((id) => { window.location.hash = `#/documents/${id}`; }, ID3);
+    await page.waitForSelector('h1:has-text("Receipt RCT-2026-0001")');
+    const r = await text(page);
+    assert.ok(r.includes('A receipt lists the payment, not goods or services.') && r.includes('Paid these invoices') && r.includes('₦10,000.00'));
+    assert.ok(!r.includes('Subtotal'));
+    assert.equal(await page.locator(`a[href="#/documents/${ID1}"]`).count(), 1);
+    await page.evaluate((id) => { window.location.hash = `#/documents/${id}`; }, ID4);
+    await page.waitForSelector('h1:has-text("Invoice (draft)")');
+    const d = await text(page);
+    assert.ok(d.includes('This document has no lines yet.') && d.includes('The totals cannot be worked out yet.'));
+    c.offline = true; await ctx.setOffline(true);
+    await page.evaluate((id) => { window.location.hash = `#/documents/${id}`; }, ID1);
+    await page.waitForSelector('text=You are offline. Connect to the internet to see this.');
+  } finally { await ctx.close(); }
 });
