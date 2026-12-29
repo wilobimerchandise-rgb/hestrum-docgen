@@ -5,6 +5,7 @@ import { QueryView } from '../components/QueryView.tsx';
 import { Pager } from '../components/Pager.tsx';
 import { naira, shortDate } from '../lib/fmt.ts';
 import { parseDocPage } from '../lib/model.ts';
+import { documentHref } from '../lib/route.ts';
 import { DOC_TYPE, PAYMENT, STATUS, label } from '../lib/words.ts';
 
 const LIMIT = 20;
@@ -51,6 +52,7 @@ export function Documents() {
                     {r.overdue && <span className="tag danger">Overdue</span>}
                   </p>
                   <p className="hint">Issued {shortDate(r.issueDate)}{r.dueDate ? ` \u00B7 due ${shortDate(r.dueDate)}` : ''}{r.createdBy ? ` \u00B7 by ${r.createdBy}` : ''}</p>
+                  <p><a className="btn" href={documentHref(r.id)} aria-label={`View details of ${label(DOC_TYPE, r.docType)} ${r.number ?? 'draft'} for ${r.customer}`}>View details</a></p>
                 </li>
               ))}
             </ul>
