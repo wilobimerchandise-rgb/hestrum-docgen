@@ -19,16 +19,19 @@ export function Payments() {
   const { offset, setOffset } = usePaging('pending');
   const { state, reload } = useQuery((signal) => rpc('list_pending_payments', { p_limit: LIMIT, p_offset: offset }, parsePendingPayments, signal), [rpc, offset]);
   const [target, setTarget] = useState<PendingPayment | null>(null);
+  const [recording, setRecording] = useState(false);
   const [notice, setNotice] = useState('');
   const holdsConfirm = session !== null && can(session, 'payments.confirm');
   const mayConfirm = session !== null && canWrite(session) && holdsConfirm;
-  const mode: PaymentMode | null = target === null ? null
+  const mayRecord = session !== null && canWrite(session) && can(session, 'payments.record_evidence') && can(session, 'customers.manage');
+  const mode: PaymentMode | null = recording ? { kind: 'pick' } : target === null ? null
     : { kind: 'confirm', paymentId: target.paymentId, customerId: target.customerId, customerName: target.customer, amount: target.amount, method: target.method, paidOn: target.paidOn, reference: target.reference };
 
   return (
     <>
       <h1 tabIndex={-1}>Payments</h1>
-      <p className="hint">Money that has been recorded but not yet confirmed. Confirming checks the money against the bank, places it on invoices and issues the receipt. To record a new payment, open the invoice.</p>
+      <p className="hint">Money that has been recorded but not yet confirmed. Confirming checks the money against the bank, places it on invoices and issues the receipt. {mayRecord ? '' : 'To record a new payment, open the invoice.'}</p>
+      {mayRecord && <p><button className="btn primary" type="button" onClick={() => setRecording(true)}>Record a payment</button></p>}
       <p className="banner info" role="status" hidden={notice === ''}>{notice}</p>
       <QueryView state={state} onRetry={reload} isEmpty={(d) => d.items.length === 0} empty="No payments are waiting to be confirmed.">
         {(d) => (
@@ -51,7 +54,7 @@ export function Payments() {
           </>
         )}
       </QueryView>
-      <PaymentDialog open={target !== null} mode={mode} canConfirmNow={false} onClose={() => setTarget(null)} onDone={(m) => { setTarget(null); setNotice(m); reload(); }} />
+      <PaymentDialog open={target !== null || recording} mode={mode} canConfirmNow={recording && session?.isOwner === true} onClose={() => { setTarget(null); setRecording(false); }} onDone={(m) => { setTarget(null); setRecording(false); setNotice(m); reload(); }} />
     </>
   );
 }
