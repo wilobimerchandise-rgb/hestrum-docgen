@@ -29,6 +29,7 @@ h2 { font-size: 1.2rem; }
 .btn:active { transform: translateY(1px); }
 .btn[aria-current="page"] { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); font-weight: 700; text-decoration: underline; }
 .btn.primary { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); }
+.btn.danger { color: var(--danger); border-color: var(--danger); }
 .btn:disabled { opacity: 0.55; cursor: not-allowed; }
 .btn:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible { outline: 3px solid var(--fg); outline-offset: 2px; }
 .banner { border-radius: var(--radius); padding: 0.75rem 1rem; margin-block: 0.75rem; border: 1px solid currentColor; }
@@ -41,7 +42,7 @@ h2 { font-size: 1.2rem; }
 .error::before { content: "Problem: "; }
 .state.error { background: var(--danger-bg); }
 label { display: block; font-weight: 600; margin-block: 0.75rem 0.25rem; }
-input[type="text"], input[type="email"], input[type="password"], input[type="search"], select { inline-size: 100%; min-block-size: 2.75rem; padding: 0.5rem 0.75rem; font: inherit;
+input[type="text"], input[type="email"], input[type="password"], input[type="search"], select, textarea { inline-size: 100%; min-block-size: 2.75rem; padding: 0.5rem 0.75rem; font: inherit;
   color: inherit; background: var(--bg); border: 1px solid var(--line); border-radius: var(--radius); }
 .check { display: flex; align-items: center; gap: 0.75rem; min-block-size: 2.75rem; }
 .check label { margin: 0; }
@@ -73,6 +74,13 @@ a { color: inherit; }
 .notes { white-space: pre-wrap; overflow-wrap: anywhere; }
 .timeline { list-style: none; padding: 0 0 0 1rem; margin: 0.75rem 0; border-inline-start: 2px solid var(--line); display: grid; gap: 0.75rem; }
 .timeline li p { margin-block: 0.125rem; }
+textarea { resize: vertical; }
+input[readonly] { overflow: hidden; text-overflow: ellipsis; }
+.modal { inline-size: min(36rem, calc(100vw - 2rem)); max-block-size: calc(100dvh - 2rem); overflow: auto; background: var(--bg); color: var(--fg);
+  border: 1px solid var(--fg); border-radius: var(--radius); padding: 1rem; }
+.modal::backdrop { background: rgb(0 0 0 / 0.55); }
+.modal h2 { margin-block-start: 0; }
+.modal h3 { font-size: 1.05rem; }
 @media (min-width: 48rem) {
   #root { padding: 2rem; }
   .cards { grid-template-columns: 1fr 1fr; }
