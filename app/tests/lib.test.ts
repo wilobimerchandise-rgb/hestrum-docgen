@@ -2,10 +2,10 @@
 // Expected values are literals written here, never taken from the code under test.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { naira, shortDate, daysBetween, lagosDay, plural } from '../src/lib/fmt.ts';
-import { parseRoute, hrefFor } from '../src/lib/route.ts';
+import { naira, shortDate, shortDateTime, qty, daysBetween, lagosDay, plural } from '../src/lib/fmt.ts';
+import { parseRoute, hrefFor, documentHref, documentIdFromHash } from '../src/lib/route.ts';
 import { NAV, allowed, can, canWrite, visibleNav } from '../src/lib/caps.ts';
-import { parseSession, parseBanner, parseDashboard, parseDocPage, parseWaybillPage, parseAttention, parseAlerts } from '../src/lib/model.ts';
+import { parseSession, parseBanner, parseDashboard, parseDocPage, parseWaybillPage, parseAttention, parseAlerts, parseDocDetail } from '../src/lib/model.ts';
 import type { Session } from '../src/lib/model.ts';
 import { classify, createRpc } from '../src/lib/rpc.ts';
 import { describeAttention, humanise, label, STATUS } from '../src/lib/words.ts';
@@ -176,4 +176,65 @@ test('C1 config: both values needed; the signature page address is checked', () 
   assert.equal(readConfig(doc({ 'hestrum-supabase-url': 'not a url', 'hestrum-anon-key': 'pub' })), null);
   assert.equal(readConfig(doc({ 'hestrum-supabase-url': 'https://p.supabase.co', 'hestrum-anon-key': 'pub', 'hestrum-signature-page': 'javascript:alert(1)' }))?.signaturePage, '../signature/');
   assert.equal(readConfig(doc({ 'hestrum-supabase-url': 'https://p.supabase.co', 'hestrum-anon-key': 'pub', 'hestrum-signature-page': '/signature/' }))?.signaturePage, '/signature/');
+});
+
+test('F6 quantity in thousandths and date-times in Lagos time; bad input is a dash', () => {
+  const cases: Array<[unknown, string]> = [['2000', '2'], ['2500', '2.5'], ['1250', '1.25'], ['500', '0.5'], ['1', '0.001'], ['0', '0'], ['10000', '10'], ['1234567', '1234.567']];
+  for (const [input, want] of cases) assert.equal(qty(input), want, String(input));
+  for (const bad of [2000, null, undefined, '', '-5', '1.5', 'abc']) assert.equal(qty(bad), '\u2013', String(bad));
+  assert.equal(shortDateTime('2026-12-05T10:30:00Z'), '05 Dec 2026, 11:30', 'Lagos is one hour ahead of UTC');
+  assert.equal(shortDateTime('2026-12-05T23:30:00Z'), '06 Dec 2026, 00:30', 'the Lagos day, not the UTC day');
+  for (const bad of [null, undefined, 5, '', 'soon']) assert.equal(shortDateTime(bad), '\u2013', String(bad));
+});
+
+test('F7 one document is opened at #/documents/<id>; the id must look exactly like a server id', () => {
+  const id = '5b1f0a52-1c1e-4d6a-8f4b-0a1b2c3d4e01';
+  assert.equal(parseRoute(`#/documents/${id}`), 'document');
+  assert.equal(parseRoute(`#/documents/${id}?x=1`), 'document');
+  assert.equal(documentIdFromHash(`#/documents/${id}`), id);
+  for (const bad of ['#/documents/', '#/documents/123', `#/documents/${id.toUpperCase()}`, `#/documents/${id}/x`, `#/documents/${id}x`, '#/documents/../waybills', '#/waybills/' + id, '#/documents/%5Cx']) {
+    assert.equal(parseRoute(bad), 'notfound', bad); assert.equal(documentIdFromHash(bad), null, bad);
+  }
+  assert.equal(documentIdFromHash('#/documents'), null);
+  assert.equal(documentHref(id), `#/documents/${id}`);
+  assert.equal(documentHref('d1'), '#/documents', 'a value that is not a server id never makes an address');
+  assert.equal(documentHref('"><script>'), '#/documents');
+});
+
+const detailOk = () => ({
+  id: '5b1f0a52-1c1e-4d6a-8f4b-0a1b2c3d4e01', doc_type: 'invoice', number: 'INV-2026-0001', status: 'issued', customer: { id: 'c1', name: 'Adaeze Okafor Ventures' },
+  issue_date: '2026-12-01', due_date: '2026-12-15', valid_until: null, payment_terms_days: 14, po_reference: 'PO-77', notes: null, source_document_id: null, source_number: null,
+  created_by_name: 'Sade Bello', issued_by_name: 'Ngozi Eze', void_reason: null, voided_at: null, vat: { enabled: true, rate_bp: 750 },
+  lines: [{ sn: 1, description: 'Cement', qty_milli: '2500', unit_kobo: '1500000', line_total: '3750000' }],
+  totals: { subtotal: '3750000', discount: '0', base: '3750000', vat: '281250', total: '4031250' },
+  position: { settled: '0', balance: '4031250', state: 'unpaid', overdue: false },
+  payments: [{ payment_id: 'p1', method: 'transfer', paid_on: '2026-12-05', status: 'confirmed', cash: '1000000', wht: '0', confirmed_at: '2026-12-05T10:30:00Z' }],
+  applied: [{ invoice_id: 'i1', invoice_number: 'INV-2026-0001', cash: '1000000', wht: '0' }],
+  timeline: [{ kind: 'customer_viewed', at: '2026-12-02T10:00:00Z', by_name: null, detail: null, count: 3, cash: null, wht: null }],
+});
+
+test('M8 parseDocDetail accepts the server shape (money stays text) and rejects a wrong shape instead of drawing half a page', () => {
+  const d = parseDocDetail(detailOk());
+  assert.ok(d);
+  assert.deepEqual([d.docType, d.number, d.customer, d.vatEnabled, d.vatRateBp, d.termsDays], ['invoice', 'INV-2026-0001', 'Adaeze Okafor Ventures', true, 750, 14]);
+  assert.deepEqual(d.lines, [{ sn: 1, description: 'Cement', qty: '2500', unit: '1500000', total: '3750000' }]);
+  assert.equal(d.totals?.total, '4031250'); assert.equal(typeof d.totals?.total, 'string');
+  assert.deepEqual(d.position, { settled: '0', balance: '4031250', state: 'unpaid', overdue: false });
+  assert.equal(d.timeline[0]?.count, 3);
+  const receipt = parseDocDetail({ ...detailOk(), doc_type: 'receipt', lines: [], totals: { subtotal: null, discount: null, base: null, vat: null, total: '1000000' }, position: null });
+  assert.deepEqual(receipt?.totals, { subtotal: null, discount: null, base: null, vat: null, total: '1000000' });
+  assert.equal(parseDocDetail({ ...detailOk(), totals: null, lines: [] })?.totals, null, 'a draft that cannot be priced');
+});
+
+test('M9 parseDocDetail refuses numbers where money should be text, missing parts, wrong types and unknown shapes', () => {
+  const o = detailOk();
+  const bads: unknown[] = [
+    null, 'x', [], {}, { ...o, id: 5 }, { ...o, customer: null }, { ...o, vat: null }, { ...o, vat: { enabled: 'yes', rate_bp: 750 } }, { ...o, lines: 'none' }, { ...o, timeline: null },
+    { ...o, totals: { ...o.totals, total: 4031250 } }, { ...o, totals: { ...o.totals, total: null } }, { ...o, totals: { ...o.totals, vat: 281250 } },
+    { ...o, lines: [{ ...o.lines[0], line_total: 3750000 }] }, { ...o, lines: [{ ...o.lines[0], qty_milli: '2.5' }] }, { ...o, lines: [{ ...o.lines[0], description: null }] },
+    { ...o, position: { ...o.position, balance: 4031250 } }, { ...o, position: { ...o.position, overdue: 'no' } },
+    { ...o, payments: [{ ...o.payments[0], cash: 1000000 }] }, { ...o, applied: [{ ...o.applied[0], wht: 0 }] }, { ...o, timeline: [{ ...o.timeline[0], at: 5 }] }, { ...o, timeline: [{ ...o.timeline[0], count: -1 }] },
+    { ...o, number: 5 }, { ...o, payment_terms_days: 'x' }, { ...o, payment_terms_days: -3 },
+  ];
+  for (const bad of bads) assert.equal(parseDocDetail(bad), null, JSON.stringify(bad)?.slice(0, 120));
 });
