@@ -14,6 +14,8 @@ export type Phase = 'signed_out' | 'needs_code' | 'loading' | 'ready' | 'denied'
 interface Ctx {
   phase: Phase; session: Session | null; banner: Banner | null; online: boolean; rpc: Rpc; config: Config; message: string;
   signIn(email: string, password: string): Promise<void>; confirm(code: string): Promise<void>; signOut(): void; expire(): void;
+  /** The sign-in token for the one call that is not a database function (the PDF link). It is read from memory each time and never stored. */
+  token(): Promise<string | null>;
 }
 const SessionContext = createContext<Ctx | null>(null);
 
@@ -75,7 +77,8 @@ export function SessionProvider({ config, children }: { config: Config; children
   const signOut = useCallback(() => { wipe(); setPhase('signed_out'); setMessage(''); }, [wipe]);
   const expire = useCallback(() => { wipe(); setPhase('signed_out'); setMessage('Please sign in again.'); }, [wipe]);
 
-  const value = useMemo<Ctx>(() => ({ phase, session, banner, online, rpc, config, message, signIn, confirm, signOut, expire }),
-    [phase, session, banner, online, rpc, config, message, signIn, confirm, signOut, expire]);
+  const token = useCallback(() => auth.accessToken(), [auth]);
+  const value = useMemo<Ctx>(() => ({ phase, session, banner, online, rpc, config, message, signIn, confirm, signOut, expire, token }),
+    [phase, session, banner, online, rpc, config, message, signIn, confirm, signOut, expire, token]);
   return <SessionContext.Provider value={value}>{children}</SessionContext.Provider>;
 }
