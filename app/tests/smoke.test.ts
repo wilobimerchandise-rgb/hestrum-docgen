@@ -39,12 +39,12 @@ after(async () => { await browser.close(); server.closeAllConnections(); await n
 interface Cloud {
   owner: boolean; caps: string[]; mode: 'full' | 'read_only' | 'blocked'; bannerShow: boolean; graceEnds: string | null; sessionStatus: number;
   docs: Array<Record<string, unknown>>; waybills: Array<Record<string, unknown>>; attention: Array<Record<string, unknown>>; alerts: Array<Record<string, unknown>>;
-  details: Record<string, unknown>; detailFails: number; actionFail: string | null; confirmFail: string | null; pending: Array<Record<string, unknown>>; openInvoices: Array<Record<string, unknown>>; links: Array<Record<string, unknown>>; pdfStatus: number; listFails: number; listStatus: number; offline: boolean; log: string[]; args: Array<{ fn: string; a: Record<string, unknown> }>;
+  details: Record<string, unknown>; detailFails: number; actionFail: string | null; confirmFail: string | null; customers: Array<Record<string, unknown>>; pending: Array<Record<string, unknown>>; openInvoices: Array<Record<string, unknown>>; links: Array<Record<string, unknown>>; pdfStatus: number; listFails: number; listStatus: number; offline: boolean; log: string[]; args: Array<{ fn: string; a: Record<string, unknown> }>;
 }
 const doc = (i: number, over: Record<string, unknown> = {}) => ({ id: `d${i}`, doc_type: 'invoice', number: `INV-2026-${String(i).padStart(4, '0')}`, status: 'issued', customer: { id: 'c', name: `Customer ${i}` },
   issue_date: '2026-12-01', due_date: '2026-12-15', total: String(150000 * i), balance: String(50000 * i), payment_state: 'partially_paid', overdue: false, po_reference: null, created_by_name: 'Ada', ...over });
 const newCloud = (over: Partial<Cloud> = {}): Cloud => ({ owner: true, caps: ['reports.view'], mode: 'full', bannerShow: false, graceEnds: null, sessionStatus: 200,
-  docs: [doc(1), doc(2, { overdue: true })], waybills: [], attention: [], alerts: [], details: {}, detailFails: 0, actionFail: null, confirmFail: null, pending: [], openInvoices: [], links: [], pdfStatus: 200, listFails: 0, listStatus: 400, offline: false, log: [], args: [], ...over });
+  docs: [doc(1), doc(2, { overdue: true })], waybills: [], attention: [], alerts: [], details: {}, detailFails: 0, actionFail: null, confirmFail: null, customers: [], pending: [], openInvoices: [], links: [], pdfStatus: 200, listFails: 0, listStatus: 400, offline: false, log: [], args: [], ...over });
 
 const json = (route: Route, body: unknown, status = 200) => route.fulfill({ status, headers: { ...CORS, 'content-type': 'application/json' }, body: JSON.stringify(body) });
 const tokenAnswer = () => ({ access_token: TOKEN, refresh_token: 'refresh-1', expires_in: 3600, user: { factors: [{ id: FACTOR, factor_type: 'totp', status: 'verified' }] } });
@@ -89,6 +89,10 @@ async function open(c: Cloud, width = 375): Promise<{ ctx: BrowserContext; page:
     }
     if (['submit_document', 'approve_and_issue', 'return_document', 'void_document', 'create_share_link', 'revoke_share_link'].includes(fn) && c.actionFail !== null) {
       await json(route, { code: 'P0001', message: c.actionFail }, 400); return;
+    }
+    if (fn === 'search_customers') {
+      const q = String(a.p_query ?? '').toLowerCase();
+      await json(route, c.customers.filter((x) => String(x.name).toLowerCase().includes(q))); return;
     }
     if (fn === 'list_pending_payments') { await json(route, { total: c.pending.length, limit: Number(a.p_limit), offset: Number(a.p_offset), items: c.pending.slice(Number(a.p_offset), Number(a.p_offset) + Number(a.p_limit)) }); return; }
     if (fn === 'list_open_invoices') { await json(route, c.openInvoices); return; }
@@ -735,8 +739,10 @@ test('A24 Payments page: waiting payments with their facts; the Owner confirms o
     await dlg.getByRole('button', { name: /Fill in automatically/ }).click();
     await dlg.getByLabel('How did you check the money?').fill('Bank app alert');
     await dlg.getByRole('button', { name: 'Confirm payment' }).click();
-    await page.waitForSelector('text=Payment of ₦1,000.50 confirmed. Receipt RCP-2026-0001 was issued.');
+    await dlg.getByText('Receipt RCP-2026-0001 was issued.').waitFor();
+    await dlg.getByRole('button', { name: 'Close' }).click();
     await page.waitForSelector('text=1 payment waits to be confirmed.');
+    await page.waitForSelector('p.banner:has-text("Payment of ₦1,000.50 confirmed. Receipt RCP-2026-0001 was issued.")');
     assert.deepEqual(c.args.find((x) => x.fn === 'confirm_payment')?.a, { p_payment_id: P1, p_allocations: [{ invoice_id: ID1, cash_kobo: '100050', wht_kobo: '0' }], p_note: 'Bank app alert' });
     assert.equal(c.args.some((x) => x.fn === 'record_payment'), false, 'confirming does not record again');
   } finally { await ctx.close(); }
@@ -769,4 +775,99 @@ test('A24 Payments page: waiting payments with their facts; the Owner confirms o
     await e.page.waitForSelector('text=You do not have access to this page.');
     assert.equal(empty.args.some((x) => x.fn === 'list_pending_payments'), false);
   } finally { await e.ctx.close(); }
+});
+
+const CUSTOMERS = [
+  { id: 'c1', name: 'Adaeze Okafor Ventures', billing_address: '1 A Street', contact_person: null, phone: '0803 000 1111', email: null },
+  { id: 'c2', name: 'Adamu Bello Stores', billing_address: '2 B Street', contact_person: null, phone: null, email: null },
+  { id: 'c3', name: 'Zainab Traders', billing_address: '3 C Street', contact_person: null, phone: null, email: null },
+];
+
+test('A25 record a payment without opening an invoice: find the customer first, then record, confirm and send the receipt', async () => {
+  const c = newCloud({ customers: CUSTOMERS, openInvoices: OPEN }); const { ctx, page } = await open(c);
+  const calls = (fn: string) => c.args.filter((x) => x.fn === fn).map((x) => x.a);
+  try {
+    await ctx.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: new URL(BASE).origin });
+    await signIn(page);
+    await page.getByRole('link', { name: 'Payments' }).click();
+    await page.waitForSelector('text=No payments are waiting to be confirmed.');
+    await page.getByRole('button', { name: 'Record a payment' }).click();
+    const dlg = page.getByRole('dialog');
+    await dlg.getByLabel(/Who paid/).fill('a');
+    await dlg.getByText('Type at least 2 letters.').waitFor();
+    await page.waitForTimeout(500);
+    assert.equal(calls('search_customers').length, 0, 'one letter asks the server nothing');
+    await dlg.getByLabel(/Who paid/).fill('zz');
+    await dlg.getByText('No customer matches. Check the spelling.').waitFor();
+    await dlg.getByLabel(/Who paid/).fill('ada');
+    await dlg.getByRole('button', { name: 'Adaeze Okafor Ventures · 0803 000 1111' }).waitFor();
+    assert.equal(await dlg.getByRole('button', { name: /Zainab/ }).count(), 0);
+    assert.deepEqual(calls('search_customers').at(-1), { p_query: 'ada', p_limit: 20, p_offset: 0 });
+    await dlg.getByRole('button', { name: /Adamu Bello Stores/ }).click();
+    await dlg.getByLabel('Amount received').waitFor();
+    assert.ok((await dlg.innerText()).includes('Adamu Bello Stores'));
+    assert.deepEqual(calls('list_open_invoices').at(-1), { p_customer_id: 'c2' });
+    await dlg.getByLabel('Amount received').fill('1,000.50');
+    await dlg.getByRole('button', { name: /Fill in automatically/ }).click();
+    await dlg.getByLabel('How did you check the money?').fill('Statement');
+    await dlg.getByRole('button', { name: 'Confirm payment' }).click();
+    await dlg.getByText('Payment of ₦1,000.50 confirmed. Receipt RCP-2026-0001 was issued.').waitFor();
+    assert.equal((calls('record_payment')[0] as Record<string, unknown>).p_customer_id, 'c2');
+    assert.equal(await dlg.getByRole('heading', { name: 'Payment confirmed' }).count(), 1);
+    await dlg.getByRole('button', { name: 'Create link' }).click();
+    const link = await dlg.locator('#share-link').inputValue();
+    assert.match(link, /\/share\/#[0-9a-f]{64}$/);
+    assert.equal((calls('create_share_link')[0] as Record<string, unknown>).p_document_id, '88888888-8888-4888-8888-888888888888', 'the link is for the receipt');
+    const wa = decodeURIComponent((await dlg.getByRole('link', { name: 'Send on WhatsApp' }).getAttribute('href')) ?? '');
+    assert.ok(wa.includes('receipt RCP-2026-0001') && wa.includes(link), wa);
+    await dlg.getByRole('button', { name: 'Close' }).click();
+    await page.waitForSelector('text=Payment of ₦1,000.50 confirmed. Receipt RCP-2026-0001 was issued.');
+    assert.equal(await page.getByRole('dialog').count(), 0);
+  } finally { await ctx.close(); }
+});
+
+test('A26 who can find customers and send receipts: no customer permission means no Record button here; no share permission means a plain Done; read-only means neither', async () => {
+  const noSearch = newCloud({ owner: false, caps: ['payments.record_evidence'] }); const a = await open(noSearch);
+  try {
+    await signIn(a.page);
+    await a.page.evaluate(() => { window.location.hash = '#/payments'; });
+    await a.page.waitForSelector('text=No payments are waiting to be confirmed.');
+    assert.equal(await a.page.getByRole('button', { name: 'Record a payment' }).count(), 0);
+    assert.ok((await text(a.page)).includes('To record a new payment, open the invoice.'));
+  } finally { await a.ctx.close(); }
+  const noShare = newCloud({ owner: false, caps: ['payments.record_evidence', 'customers.manage'], customers: CUSTOMERS }); const b = await open(noShare);
+  try {
+    await signIn(b.page);
+    await b.page.evaluate(() => { window.location.hash = '#/payments'; });
+    await b.page.getByRole('button', { name: 'Record a payment' }).click();
+    const dlg = b.page.getByRole('dialog');
+    await dlg.getByLabel(/Who paid/).fill('zain');
+    await dlg.getByRole('button', { name: /Zainab Traders/ }).click();
+    await dlg.getByLabel('Amount received').fill('250');
+    assert.equal(await dlg.getByLabel(/I have checked the money/).count(), 0, 'only the Owner confirms');
+    await dlg.getByRole('button', { name: 'Record payment' }).click();
+    await b.page.waitForSelector('text=Payment of ₦250.00 recorded. It waits for the Owner to confirm.');
+    assert.equal(noShare.args.some((x) => x.fn === 'confirm_payment' || x.fn === 'create_share_link'), false);
+  } finally { await b.ctx.close(); }
+  const ro = newCloud({ mode: 'read_only', customers: CUSTOMERS }); const c = await open(ro);
+  try {
+    await signIn(c.page);
+    await c.page.evaluate(() => { window.location.hash = '#/payments'; });
+    await c.page.waitForSelector('text=No payments are waiting to be confirmed.');
+    assert.equal(await c.page.getByRole('button', { name: 'Record a payment' }).count(), 0);
+  } finally { await c.ctx.close(); }
+  const sharePlain = newCloud({ owner: false, caps: ['payments.confirm'], pending: [PENDING()], openInvoices: OPEN }); const d = await open(sharePlain);
+  try {
+    await signIn(d.page);
+    await d.page.evaluate(() => { window.location.hash = '#/payments'; });
+    await d.page.getByRole('button', { name: /^Confirm ₦1,000.50/ }).click();
+    const dlg = d.page.getByRole('dialog');
+    await dlg.getByRole('button', { name: /Fill in automatically/ }).click();
+    await dlg.getByLabel('How did you check the money?').fill('Alert');
+    await dlg.getByRole('button', { name: 'Confirm payment' }).click();
+    await dlg.getByText('Receipt RCP-2026-0001 was issued.').waitFor();
+    assert.equal(await dlg.getByRole('button', { name: 'Create link' }).count(), 0, 'no share permission, no share panel');
+    await dlg.getByRole('button', { name: 'Done' }).click();
+    await d.page.waitForSelector('text=No payments are waiting to be confirmed.');
+  } finally { await d.ctx.close(); }
 });
