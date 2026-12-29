@@ -4,22 +4,29 @@ import { useApp } from '../state/session.tsx';
 import { useQuery } from '../state/query.ts';
 import { QueryView } from '../components/QueryView.tsx';
 import { Modal } from '../components/Modal.tsx';
+import { SharePanel } from './DocumentActions.tsx';
+import { can, canWrite } from '../lib/caps.ts';
+import { useDebounced } from '../state/query.ts';
 import { lagosDay, naira, shortDate } from '../lib/fmt.ts';
-import { parseConfirmed, parseOpenInvoices, parsePaymentId } from '../lib/model.ts';
-import type { OpenInvoiceRow } from '../lib/model.ts';
+import { parseConfirmed, parseCustomerHits, parseOpenInvoices, parsePaymentId } from '../lib/model.ts';
+import type { CustomerHit, OpenInvoiceRow } from '../lib/model.ts';
 import { ALLOCATION_WORDS, checkAllocation, koboToInput, leftToPlace, nairaToKobo, spread } from '../lib/payments.ts';
 import type { Allocation } from '../lib/payments.ts';
 import { METHOD, actionError } from '../lib/words.ts';
 
 export type PaymentMode =
   | { kind: 'new'; customerId: string; customerName: string }
+  | { kind: 'pick' }
   | { kind: 'confirm'; paymentId: string; customerId: string; customerName: string; amount: string; method: string; paidOn: string; reference: string | null };
 
 interface Typed { cash: string; wht: string; }
 
 // One form for both jobs. "new" records the money a customer paid, and (for the Owner) confirms it in the same step. "confirm" places a payment someone
 // else already recorded. The sum of cash given to invoices must equal the payment; the server checks every rule again and decides.
-function PaymentForm({ mode, canConfirmNow, onBusy, onClose, onDone }: { mode: PaymentMode; canConfirmNow: boolean; onBusy: (b: boolean) => void; onClose: () => void; onDone: (message: string) => void }) {
+export interface Confirmation { message: string; receiptId: string; receiptNumber: string; }
+type Resolved = Exclude<PaymentMode, { kind: 'pick' }>;
+
+function PaymentForm({ mode, canConfirmNow, onBusy, onClose, onDone, onConfirmed }: { mode: Resolved; canConfirmNow: boolean; onBusy: (b: boolean) => void; onClose: () => void; onDone: (message: string) => void; onConfirmed: (c: Confirmation) => void }) {
   const { rpc, expire } = useApp();
   const { state, reload } = useQuery((signal) => rpc('list_open_invoices', { p_customer_id: mode.customerId }, parseOpenInvoices, signal), [rpc, mode.customerId]);
   const today = lagosDay(Date.now());
@@ -94,7 +101,7 @@ function PaymentForm({ mode, canConfirmNow, onBusy, onClose, onDone }: { mode: P
     const c = await rpc('confirm_payment', { p_payment_id: id, p_allocations: rows.map((x) => ({ invoice_id: x.invoiceId, cash_kobo: x.cash, wht_kobo: x.wht })), p_note: note.trim() }, parseConfirmed);
     if (!alive.current) return;
     setBusy(false);
-    if (c.ok) { onDone(`Payment of ${naira(amount)} confirmed. Receipt ${c.data.receiptNumber} was issued.`); return; }
+    if (c.ok) { onConfirmed({ message: `Payment of ${naira(amount)} confirmed. Receipt ${c.data.receiptNumber} was issued.`, receiptId: c.data.receiptId, receiptNumber: c.data.receiptNumber }); return; }
     fail(c);
   }
 
@@ -175,11 +182,57 @@ function PaymentForm({ mode, canConfirmNow, onBusy, onClose, onDone }: { mode: P
   );
 }
 
-export function PaymentDialog({ open, mode, canConfirmNow, onClose, onDone }: { open: boolean; mode: PaymentMode | null; canConfirmNow: boolean; onClose: () => void; onDone: (message: string) => void }) {
-  const [busy, setBusy] = useState(false);
+// Step one when no invoice is open: find the customer. Two letters or more of the name, or three digits of the phone number, as the server requires.
+function CustomerPicker({ onPick, onClose }: { onPick: (c: CustomerHit) => void; onClose: () => void }) {
+  const { rpc } = useApp();
+  const [text, setText] = useState('');
+  const q = useDebounced(text.trim(), 300);
+  const ready = q.length >= 2;
+  const { state, reload } = useQuery((signal) => (ready ? rpc('search_customers', { p_query: q, p_limit: 20, p_offset: 0 }, parseCustomerHits, signal) : Promise.resolve({ ok: true as const, data: [] as CustomerHit[] })), [rpc, q, ready]);
   return (
-    <Modal open={open && mode !== null} title={mode?.kind === 'confirm' ? 'Confirm this payment' : 'Record a payment'} busy={busy} onClose={onClose}>
-      {mode !== null && <PaymentForm mode={mode} canConfirmNow={canConfirmNow} onBusy={setBusy} onClose={onClose} onDone={onDone} />}
+    <>
+      <label htmlFor="cust-q">Who paid? Type part of the name or phone number</label>
+      <input id="cust-q" type="search" autoComplete="off" value={text} onChange={(e) => setText(e.target.value)} />
+      {!ready ? <p className="hint">Type at least 2 letters.</p> : (
+        <QueryView state={state} onRetry={reload} isEmpty={(d) => d.length === 0} empty="No customer matches. Check the spelling.">
+          {(hits) => (
+            <ul className="cards">
+              {hits.map((h) => (
+                <li key={h.id} className="card">
+                  <button className="btn" type="button" onClick={() => onPick(h)}>{h.name}{h.phone ? ` \u00B7 ${h.phone}` : ''}</button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </QueryView>
+      )}
+      <p><button className="btn" type="button" onClick={onClose}>Cancel</button></p>
+    </>
+  );
+}
+
+export function PaymentDialog({ open, mode, canConfirmNow, onClose, onDone }: { open: boolean; mode: PaymentMode | null; canConfirmNow: boolean; onClose: () => void; onDone: (message: string) => void }) {
+  const { session } = useApp();
+  const [busy, setBusy] = useState(false);
+  const [picked, setPicked] = useState<CustomerHit | null>(null);
+  const [confirmed, setConfirmed] = useState<Confirmation | null>(null);
+  useEffect(() => { if (!open) { setPicked(null); setConfirmed(null); setBusy(false); } }, [open]);
+  const resolved: Resolved | null = mode === null ? null : mode.kind === 'pick' ? (picked === null ? null : { kind: 'new', customerId: picked.id, customerName: picked.name }) : mode;
+  // Closing after a confirmation (button, Escape or Done) reports it, so the page shows the notice and reloads; closing before that is a plain cancel.
+  const finish = () => { if (confirmed !== null) onDone(confirmed.message); else onClose(); };
+  const mayShare = session !== null && canWrite(session) && can(session, 'documents.share');
+  const title = confirmed !== null ? 'Payment confirmed' : mode?.kind === 'confirm' ? 'Confirm this payment' : mode?.kind === 'pick' && picked === null ? 'Record a payment: choose the customer' : 'Record a payment';
+  return (
+    <Modal open={open && mode !== null} title={title} busy={busy} onClose={finish}>
+      {confirmed !== null ? (
+        <>
+          <p role="status">{confirmed.message}</p>
+          {mayShare
+            ? <SharePanel d={{ id: confirmed.receiptId, docType: 'receipt', number: confirmed.receiptNumber, status: 'issued' }} onClose={finish} />
+            : <p><button className="btn primary" type="button" onClick={finish}>Done</button></p>}
+        </>
+      ) : mode !== null && resolved === null ? <CustomerPicker onPick={setPicked} onClose={onClose} />
+        : resolved !== null && <PaymentForm mode={resolved} canConfirmNow={canConfirmNow} onBusy={setBusy} onClose={onClose} onDone={onDone} onConfirmed={setConfirmed} />}
     </Modal>
   );
 }
