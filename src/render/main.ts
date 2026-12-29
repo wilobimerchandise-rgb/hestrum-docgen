@@ -24,6 +24,7 @@ import type { SqlClient } from './db.ts';
 import { run } from './worker.ts';
 import type { Logger, RunResult, Storage } from './worker.ts';
 import type { Theme } from './template.ts';
+import { loadLogo } from './logo.ts';
 
 export type Config = {
   databaseUrl: string; supabaseUrl: string; storageToken: string; bucket: string;
@@ -101,6 +102,8 @@ export async function main(env: Env = process.env): Promise<number> {
   const logger = jsonLogger();
   let config: Config;
   try { config = parseConfig(env); } catch (e) { logger.error('config_invalid', { error: e instanceof Error ? e.message : 'CONFIG_INVALID' }); return 2; }
+  try { config = { ...config, theme: { ...config.theme, logoPng: loadLogo(env.RENDER_LOGO_FILE) } }; }
+  catch (e) { logger.error('config_invalid', { error: `${e instanceof Error ? e.message : 'LOGO_INVALID'} RENDER_LOGO_FILE` }); return 2; }
 
   const { Client } = await import('pg');
   const client = new Client({ connectionString: config.databaseUrl, application_name: 'docgen-render-worker', connectionTimeoutMillis: 15_000, query_timeout: 30_000 });
