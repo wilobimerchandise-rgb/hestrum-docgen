@@ -7,6 +7,7 @@ import { documentHref, hrefFor } from '../lib/route.ts';
 import { parseDocDetail } from '../lib/model.ts';
 import type { DocDetail, TimelineEvent } from '../lib/model.ts';
 import { DocumentActions } from './DocumentActions.tsx';
+import { RecordPayment } from './RecordPayment.tsx';
 import { DOC_TYPE, METHOD, PAYMENT, PAY_STATUS, STATUS, TIMELINE, humanise, label } from '../lib/words.ts';
 
 const hasMoney = (k: string | null): k is string => k !== null && k !== '0';
@@ -50,6 +51,7 @@ function Body({ d, onChanged }: { d: DocDetail; onChanged: (message: string) => 
       </p>
       <Facts d={d} />
       <DocumentActions d={d} onChanged={onChanged} />
+      <RecordPayment d={d} onChanged={onChanged} />
       {d.status === 'void' && <p className="banner danger" role="status"><strong>Void. </strong>{d.voidReason ?? 'No reason was recorded.'}{d.voidedAt ? ` (${shortDateTime(d.voidedAt)})` : ''}</p>}
 
       <h2>{d.lines.length > 0 ? 'Lines' : 'Details'}</h2>
