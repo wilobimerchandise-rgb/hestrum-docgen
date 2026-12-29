@@ -12,7 +12,11 @@
 //
 // The authorisation block (Playbook 11.11 step 4) is drawn only from the snapshot's `authorisation` key and the signature file the worker
 // checked. A snapshot from before that key existed prints exactly as it always did. A draft preview shows two empty outlined boxes.
-// Not drawn yet: the logo. The brand colours and the credit line text are passed in; the playbook gives neither a value.
+// The logo (Playbook 7.6): a small mark in the letterhead, and the same mark repeated in a staggered pattern behind the page content at light
+// strength (WATERMARK_OPACITY), on every page of every document type. It sits on a fixed layer behind the text (z-index -1), so it never changes
+// the text, the line breaks or the page count. The logo arrives as PNG bytes in the theme; anything that is not a sound PNG fails the job
+// (TEMPLATE_DATA_INVALID) instead of printing a document without its logo by surprise. A theme with no logo prints as it always did.
+// The brand colours and the credit line text are passed in; the playbook gives neither a value.
 
 import { nairaInWords } from './words.ts';
 import { renderStampSvg } from './stamp.ts';
@@ -21,7 +25,11 @@ export type Theme = {
   brand: string;            // #RRGGBB: the table header fill
   brandLight: string;       // #RRGGBB: the Total row fill
   creditText: string | null; // for example "Prepared with Hestrum DocGen"; null while the credit is off
+  logoPng?: Uint8Array | null; // the business logo as a PNG; absent or null prints no logo
 };
+
+/** Throws TEMPLATE_DATA_INVALID unless the bytes are a sound PNG of a usable size. */
+export function checkLogo(png: Uint8Array): void { prepareLogo(png); }
 
 export type Page = { html: string; footer: string };
 
@@ -85,6 +93,34 @@ export function formatDate(v: unknown): string {
 
 const HEX = /^#[0-9a-fA-F]{6}$/;
 
+// ---- the logo ---------------------------------------------------------------------------------------------------------------------------------
+/** How strong the tiled watermark is: 0.10 means the logo is drawn at ten percent strength, so dark green becomes a pale tint on white paper. */
+export const WATERMARK_OPACITY = 0.1;
+export const LOGO_LETTERHEAD_MM = 20;         // height of the mark in the letterhead
+const LOGO_MAX_BYTES = 1_000_000;
+const LOGO_MIN_PX = 64;
+const LOGO_MAX_PX = 4096;
+const MARK_MM = 26;                           // size of each repeated mark
+// The pattern is laid out by hand on the printable area (A4 less the page margins: 182 mm by 265 mm). Rows are 33 mm apart and every second row is
+// moved 30 mm sideways, so the marks are staggered. Each mark lies wholly inside the area and no two touch (the nearest centres are over 40 mm apart).
+export const WATERMARK_MARKS: ReadonlyArray<{ x: number; y: number }> = Array.from({ length: 8 }, (_, r) =>
+  [0, 1, 2].map((c) => ({ x: 4 + 60 * c + (r % 2 === 1 ? 30 : 0), y: 3 + 33 * r }))).flat();
+
+type Logo = { uri: string; w: number; h: number; wMm: number };
+
+/** Checks the PNG and builds everything the page needs from it. Not a PNG, too small, too large or too heavy: TEMPLATE_DATA_INVALID. */
+function prepareLogo(png: Uint8Array | null | undefined): Logo | null {
+  if (png === null || png === undefined) return null;
+  if (!(png instanceof Uint8Array) || png.length > LOGO_MAX_BYTES) return fail();
+  let size: { w: number; h: number };
+  try { size = pngSize(png); } catch { return fail(); }
+  const iend = [0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82];   // a whole PNG ends with an empty IEND chunk
+  if (iend.some((b, i) => png[png.length - 12 + i] !== b)) return fail();
+  if (size.w < LOGO_MIN_PX || size.h < LOGO_MIN_PX || size.w > LOGO_MAX_PX || size.h > LOGO_MAX_PX) return fail();
+  const uri = `data:image/png;base64,${Buffer.from(png).toString('base64')}`;
+  return { uri, w: size.w, h: size.h, wMm: Math.round(((LOGO_LETTERHEAD_MM * size.w) / size.h) * 100) / 100 };
+}
+
 const CSS = (t: Theme) => `
 @page { size: A4 portrait; margin: 14mm 14mm 18mm 14mm; }
 * { box-sizing: border-box; }
@@ -128,19 +164,26 @@ table.top { margin-bottom: 0; }
 table.cont { margin-top: -1px; }
 .auth, .auth * { -webkit-print-color-adjust: exact; print-color-adjust: exact; forced-color-adjust: none; }
 .note { white-space: pre-wrap; overflow-wrap: anywhere; }
+.brandrow { display: flex; align-items: center; gap: 4mm; }
+.logo { display: block; flex: none; object-fit: contain; }
+.wm-logo { position: fixed; top: 0; left: 0; width: 100%; height: 100%; z-index: -1; pointer-events: none; overflow: hidden; opacity: ${WATERMARK_OPACITY}; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+.wm-logo i { position: absolute; display: block; width: ${MARK_MM}mm; height: ${MARK_MM}mm; background-position: center; background-size: contain; background-repeat: no-repeat; }
 .watermark { position: fixed; top: 0; left: 0; width: 100%; height: 100%; z-index: -1; display: flex; align-items: center; justify-content: center; pointer-events: none; }
 .watermark span { font-size: 110pt; font-weight: 700; color: #000; opacity: 0.07; transform: rotate(-35deg); letter-spacing: 0.1em; }
 `;
 
 function lines(...rows: string[]): string { return rows.filter((r) => r !== '').join('<br>'); }
 
-function letterhead(data: Obj, showTin: boolean): string {
+function letterhead(data: Obj, showTin: boolean, logo: Logo | null): string {
   const b = obj(data.business);
   const reg = optStr(b.registration_number);
   const tin = showTin ? optStr(b.tin) : '';
-  return `<div class="band"><div><div class="biz-name">${esc(str(b.name))}</div>
+  const text = `<div><div class="biz-name">${esc(str(b.name))}</div>
 <div class="small">${lines(esc(optStr(b.address)), esc([optStr(b.phone), optStr(b.email)].filter(Boolean).join(' | ')),
-    reg ? `RC/Reg. No: ${esc(reg)}` : '', tin ? `TIN: ${esc(tin)}` : '')}</div></div></div>`;
+    reg ? `RC/Reg. No: ${esc(reg)}` : '', tin ? `TIN: ${esc(tin)}` : '')}</div></div>`;
+  if (logo === null) return `<div class="band">${text}</div>`;
+  const mark = `<img class="logo" alt="${esc(str(b.name))} logo" width="${logo.w}" height="${logo.h}" style="width:${logo.wMm}mm;height:${LOGO_LETTERHEAD_MM}mm" src="${logo.uri}">`;
+  return `<div class="band"><div class="brandrow">${mark}${text}</div></div>`;
 }
 
 function title(label: string, refs: string[]): string {
@@ -283,7 +326,7 @@ function emptyBlock(): string {
   return '<section class="auth keep" aria-label="Authorisation"><div class="auth-row"><div class="empty-box sig">Added when issued</div><div class="empty-box stp">Added when issued</div></div></section>';
 }
 
-type Ctx = { preview: boolean; assets?: Assets };
+type Ctx = { preview: boolean; assets?: Assets; logo: Logo | null };
 const authOn = (data: Obj, c: Ctx): boolean => c.preview || data.authorisation !== undefined;
 
 /** The closing part of a document. Old snapshots (no authorisation key) keep their old closing exactly; new ones get the kept-whole block. */
@@ -302,7 +345,7 @@ function saleDocument(type: 'invoice' | 'quotation', data: Obj, c: Ctx): string 
   const number = preview ? '' : esc(str(d.number));
   const refs = [number ? `${label === 'INVOICE' ? 'Invoice' : 'Quotation'} No: <strong>${number}</strong>` : '', preview ? '' : `Issue date: ${esc(formatDate(d.issue_date))}`,
     termsLine(d, type), d.po_reference ? `Reference: ${esc(str(d.po_reference))}` : ''];
-  return `${letterhead(data, obj(data.vat).enabled === true)}
+  return `${letterhead(data, obj(data.vat).enabled === true, c.logo)}
 <div class="cols"><div>${title(label, refs)}</div><div>${billTo(obj(data.customer))}</div></div>
 ${items.main}
 ${closing(data, c, `${items.last}${totalsGrid(data, true)}
@@ -322,7 +365,7 @@ function receipt(data: Obj, c: Ctx): string {
   const stamp = str(data.stamp);
   if (stamp !== 'PAID' && stamp !== 'PART PAID') fail();
   const method = esc(str(p.method).replace(/_/g, ' '));
-  return `${letterhead(data, false)}
+  return `${letterhead(data, false, c.logo)}
 <div class="cols"><div>${title('RECEIPT', [`Receipt No: <strong>${esc(str(d.number))}</strong>`, `Date: ${esc(formatDate(d.issue_date))}`,
     `Payment received: ${esc(formatDate(p.paid_on))}`, `Method: ${method}`, p.reference ? `Reference: ${esc(str(p.reference))}` : ''])}</div>
 <div>${billTo(obj(data.customer), 'Received from')}</div></div>
@@ -342,7 +385,7 @@ function creditNote(data: Obj, c: Ctx): string {
   const credit: { label: string; value: string; total?: boolean }[] = [{ label: 'Credit before VAT', value: money(kobo(t.subtotal)) }];
   if (vat.enabled === true) credit.push({ label: vatLabel(vat), value: money(kobo(t.vat)) });
   credit.push({ label: 'Total credit', value: money(kobo(t.total)), total: true });
-  return `${letterhead(data, vat.enabled === true)}
+  return `${letterhead(data, vat.enabled === true, c.logo)}
 <div class="cols"><div>${title('CREDIT NOTE', [`Credit Note No: <strong>${esc(str(d.number))}</strong>`, `Date: ${esc(formatDate(d.issue_date))}`,
     `Against invoice: ${esc(str(d.invoice_number))}`])}</div><div>${billTo(obj(data.customer), 'Credited to')}</div></div>
 ${d.reason ? `<div class="keep"><h2>Reason</h2><div class="note">${esc(str(d.reason))}</div></div>` : ''}
@@ -368,7 +411,7 @@ function waybill(data: Obj, c: Ctx): string {
   const dispatch = obj(data.dispatch);
   const wbTable = splitTable([{ label: 'SN', cls: 'c', width: '10mm' }, { label: 'Description', width: 'auto' }, { label: 'Qty', cls: 'r', width: '22mm' }, { label: 'Unit', width: '24mm' },
     { label: 'Remarks', width: '45mm' }], rows, authOn(data, c));
-  return `${letterhead(data, false)}
+  return `${letterhead(data, false, c.logo)}
 <div class="cols"><div>${title('WAYBILL', [`Waybill No: <strong>${esc(str(d.number))}</strong>`, `Issue date: ${esc(formatDate(d.issue_date))}`,
     source ? `Linked to: ${source}` : ''])}</div></div>
 <div class="cols"><div class="keep"><h2>Deliver to</h2><strong>${esc(str(to.name))}</strong><br><span class="small">${lines(esc(optStr(to.address)), esc(optStr(to.phone)))}</span></div>
@@ -401,13 +444,15 @@ export function renderPage(input: RenderInput, theme: Theme): Page {
   const data = obj(input.data);
   if (preview !== (data.preview === true)) fail();      // a preview is drawn only from a preview payload, an issued PDF never from one
   const type = input.documentType;
-  const c: Ctx = { preview, assets: input.assets };
+  const logo = prepareLogo(theme.logoPng);
+  const c: Ctx = { preview, assets: input.assets, logo };
   const body = type === 'invoice' || type === 'quotation' ? saleDocument(type, data, c)
     : type === 'receipt' ? receipt(data, c)
     : type === 'credit_note' ? creditNote(data, c)
     : type === 'waybill' ? waybill(data, c)
     : fail();
-  const watermark = preview ? '<div class="watermark" aria-hidden="true"><span>DRAFT</span></div>' : '';
+  const mark = logo === null ? '' : `<style>.wm-logo i{background-image:url(${logo.uri})}</style><div class="wm-logo" aria-hidden="true">${WATERMARK_MARKS.map((m) => `<i style="left:${m.x}mm;top:${m.y}mm"></i>`).join('')}</div>`;
+  const watermark = mark + (preview ? '<div class="watermark" aria-hidden="true"><span>DRAFT</span></div>' : '');
   const html = `<!doctype html><html lang="en"><head><meta charset="utf-8">`
     + `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:">`
     + `<title>${esc(type)}</title><style>${CSS(theme)}</style></head><body${authOn(data, c) ? ' class="auth-on"' : ''}>${watermark}${body}</body></html>`;
