@@ -78,7 +78,7 @@ async function open(c: Cloud, width = 375): Promise<{ ctx: BrowserContext; page:
     if (fn === 'dashboard_summary') { await json(route, { as_of: '2026-12-22', owed: '25000000', owed_invoices: 3, overdue: '1050000', overdue_invoices: 1, awaiting_approval: 2 }); return; }
     if (fn === 'list_documents' || fn === 'list_waybills') {
       if (c.listFails > 0) { c.listFails--; await json(route, { code: 'P0001', message: 'LIMIT_INVALID' }, c.listStatus); return; }
-      const all = fn === 'list_documents' ? c.docs : c.waybills; const off = Number(a.p_offset ?? 0); const lim = Number(a.p_limit ?? 20);
+      const all = fn === 'list_documents' ? c.docs.filter((x) => a.p_status === undefined || a.p_status === null || x.status === a.p_status) : c.waybills; const off = Number(a.p_offset ?? 0); const lim = Number(a.p_limit ?? 20);
       await json(route, { total: all.length, limit: lim, offset: off, items: all.slice(off, off + lim) }); return;
     }
     if (fn === 'get_document_detail') {
@@ -122,7 +122,7 @@ test('A1 the Owner signs in with the code, sees all six menu items and the Home 
   const c = newCloud(); const { ctx, page } = await open(c);
   try {
     await signIn(page);
-    assert.deepEqual(await menu(page), ['Home', 'Documents', 'Waybills', 'Needs attention', 'Alerts', 'Settings']);
+    assert.deepEqual(await menu(page), ['Home', 'Documents', 'Approvals', 'Waybills', 'Needs attention', 'Alerts', 'Settings']);
     await page.waitForSelector('.tiles');
     const t = await text(page);
     for (const want of ['₦250,000.00', '₦10,500.00', '3 open invoices', '1 invoice past the due date', '22 Dec 2026']) assert.ok(t.includes(want), want);
@@ -470,7 +470,7 @@ test('A18 submit, approve and issue, return and void call the right function wit
     const dialog = page.getByRole('dialog');
     await dialog.waitFor();
     assert.equal(await dialog.getByRole('button', { name: 'Return it' }).isDisabled(), true, 'no reason, no button');
-    assert.equal(await page.evaluate(() => document.activeElement?.id), 'return-reason', 'focus goes to the reason box');
+    assert.equal(await page.evaluate(() => document.activeElement?.id), `return-reason-${ID2}`, 'focus goes to the reason box');
     await dialog.getByLabel('Reason').fill('   ');
     assert.equal(await dialog.getByRole('button', { name: 'Return it' }).isDisabled(), true, 'spaces only is not a reason');
     await dialog.getByLabel('Reason').fill('Wrong customer address');
@@ -570,4 +570,45 @@ test('A20 share: the link is built from the token after #, WhatsApp and copy are
     const stored = await page.evaluate(() => JSON.stringify({ ...localStorage }) + JSON.stringify({ ...sessionStorage }) + document.cookie);
     assert.ok(!stored.includes('ab'.repeat(32)) && !stored.includes(TOKEN), 'no token or share token in browser storage');
   } finally { await ctx.close(); }
+});
+
+test('A21 Approvals: lists only documents waiting, Approve and Return work from the card in three taps, Review opens the document, and a person without the right has no such page', async () => {
+  const wait = (i: number, over: Record<string, unknown> = {}) => doc(i, { id: i === 1 ? ID1 : ID2, status: 'pending_approval', number: null, balance: null, payment_state: null, issue_date: null, due_date: '2026-12-30', ...over });
+  const c = newCloud({ docs: [wait(1), wait(2), doc(3, { id: ID3 })], details: { [ID1]: detailBase({ id: ID1, status: 'pending_approval', number: null }) } });
+  const { ctx, page } = await open(c);
+  try {
+    await signIn(page);
+    await page.getByRole('link', { name: 'Approvals' }).click();
+    await page.waitForSelector('h1:has-text("Approvals")');
+    await page.waitForSelector('text=2 documents wait for approval.');
+    assert.deepEqual(c.args.find((x) => x.fn === 'list_documents')?.a, { p_status: 'pending_approval', p_limit: 20, p_offset: 0 });
+    assert.equal(await page.locator('ul.cards > li').count(), 2, 'the issued invoice is not in the queue');
+    assert.equal(await page.getByRole('button', { name: /^Approve and issue: Invoice \(draft\) for Customer 1/ }).count(), 1, 'each button says which document it is for');
+    assert.equal(await page.getByRole('button', { name: /Void|Share|Download|Submit/ }).count(), 0, 'only Approve and Return are drawn here');
+    await page.getByRole('button', { name: /^Return with a comment: .* for Customer 2/ }).click();
+    const d1 = page.getByRole('dialog'); await d1.getByLabel('Reason').fill('Price is too low');
+    await d1.getByRole('button', { name: 'Return it' }).click();
+    await page.waitForSelector('text=Returned with your comment.');
+    assert.deepEqual(c.args.filter((x) => x.fn === 'return_document').map((x) => x.a), [{ p_id: ID2, p_reason: 'Price is too low' }]);
+    await page.getByRole('button', { name: /^Approve and issue: .* for Customer 1/ }).click();
+    await page.getByRole('dialog').getByRole('button', { name: 'Approve and issue' }).click();
+    await page.waitForSelector('text=Approved and issued as INV-2026-0001.');
+    assert.deepEqual(c.args.filter((x) => x.fn === 'approve_and_issue').map((x) => x.a), [{ p_id: ID1 }]);
+    await page.getByRole('link', { name: /^Review Invoice draft for Customer 1/ }).click();
+    await page.waitForSelector('h1:has-text("Invoice (draft)")');
+    assert.equal(await page.evaluate(() => window.location.hash), `#/documents/${ID1}`);
+  } finally { await ctx.close(); }
+  const empty = newCloud({ docs: [doc(3, { id: ID3 })] }); const e = await open(empty);
+  try {
+    await signIn(e.page);
+    await e.page.evaluate(() => { window.location.hash = '#/approvals'; });
+    await e.page.waitForSelector('text=Nothing is waiting for approval.');
+  } finally { await e.ctx.close(); }
+  const staff = newCloud({ owner: false, caps: [] }); const s = await open(staff);
+  try {
+    await signIn(s.page);
+    await s.page.evaluate(() => { window.location.hash = '#/approvals'; });
+    await s.page.waitForSelector('text=You do not have access to this page.');
+    assert.equal(staff.args.some((x) => x.fn === 'list_documents'), false, 'the server is not even asked');
+  } finally { await s.ctx.close(); }
 });
