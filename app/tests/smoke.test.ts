@@ -39,12 +39,12 @@ after(async () => { await browser.close(); server.closeAllConnections(); await n
 interface Cloud {
   owner: boolean; caps: string[]; mode: 'full' | 'read_only' | 'blocked'; bannerShow: boolean; graceEnds: string | null; sessionStatus: number;
   docs: Array<Record<string, unknown>>; waybills: Array<Record<string, unknown>>; attention: Array<Record<string, unknown>>; alerts: Array<Record<string, unknown>>;
-  details: Record<string, unknown>; detailFails: number; listFails: number; listStatus: number; offline: boolean; log: string[]; args: Array<{ fn: string; a: Record<string, unknown> }>;
+  details: Record<string, unknown>; detailFails: number; actionFail: string | null; links: Array<Record<string, unknown>>; pdfStatus: number; listFails: number; listStatus: number; offline: boolean; log: string[]; args: Array<{ fn: string; a: Record<string, unknown> }>;
 }
 const doc = (i: number, over: Record<string, unknown> = {}) => ({ id: `d${i}`, doc_type: 'invoice', number: `INV-2026-${String(i).padStart(4, '0')}`, status: 'issued', customer: { id: 'c', name: `Customer ${i}` },
   issue_date: '2026-12-01', due_date: '2026-12-15', total: String(150000 * i), balance: String(50000 * i), payment_state: 'partially_paid', overdue: false, po_reference: null, created_by_name: 'Ada', ...over });
 const newCloud = (over: Partial<Cloud> = {}): Cloud => ({ owner: true, caps: ['reports.view'], mode: 'full', bannerShow: false, graceEnds: null, sessionStatus: 200,
-  docs: [doc(1), doc(2, { overdue: true })], waybills: [], attention: [], alerts: [], details: {}, detailFails: 0, listFails: 0, listStatus: 400, offline: false, log: [], args: [], ...over });
+  docs: [doc(1), doc(2, { overdue: true })], waybills: [], attention: [], alerts: [], details: {}, detailFails: 0, actionFail: null, links: [], pdfStatus: 200, listFails: 0, listStatus: 400, offline: false, log: [], args: [], ...over });
 
 const json = (route: Route, body: unknown, status = 200) => route.fulfill({ status, headers: { ...CORS, 'content-type': 'application/json' }, body: JSON.stringify(body) });
 const tokenAnswer = () => ({ access_token: TOKEN, refresh_token: 'refresh-1', expires_in: 3600, user: { factors: [{ id: FACTOR, factor_type: 'totp', status: 'verified' }] } });
@@ -59,6 +59,11 @@ async function open(c: Cloud, width = 375): Promise<{ ctx: BrowserContext; page:
     if (p === '/auth/v1/token') { const b = JSON.parse(req.postData() ?? '{}') as { password?: string }; if (b.password === 'wrong') { await json(route, { error: 'invalid_grant' }, 400); return; } await json(route, tokenAnswer()); return; }
     if (p.endsWith('/challenge')) { await json(route, { id: CHALLENGE }); return; }
     if (p.endsWith('/verify')) { const b = JSON.parse(req.postData() ?? '{}') as { code?: string }; await (b.code === '123456' ? json(route, tokenAnswer()) : json(route, { msg: 'bad' }, 422)); return; }
+    if (p === '/functions/v1/pdf-link') {
+      c.args.push({ fn: 'pdf-link', a: JSON.parse(req.postData() ?? '{}') as Record<string, unknown> });
+      if (c.pdfStatus !== 200) { await json(route, { error: 'x' }, c.pdfStatus); return; }
+      await json(route, { kind: 'document', url: 'https://files.test/signed/INV-2026-0001.pdf?t=abc', expires_in: 600, filename: 'INV-2026-0001.pdf' }); return;
+    }
     if (!p.startsWith('/rest/v1/rpc/')) { await route.fulfill({ status: 404, headers: CORS, body: '' }); return; }
     const fn = p.slice('/rest/v1/rpc/'.length); const a = JSON.parse(req.postData() ?? '{}') as Record<string, unknown>;
     c.args.push({ fn, a });
@@ -82,6 +87,17 @@ async function open(c: Cloud, width = 375): Promise<{ ctx: BrowserContext; page:
       if (d === undefined) { await json(route, { code: 'P0001', message: 'DOCUMENT_NOT_FOUND' }, 400); return; }
       await json(route, d); return;
     }
+    if (['submit_document', 'approve_and_issue', 'return_document', 'void_document', 'create_share_link', 'revoke_share_link'].includes(fn) && c.actionFail !== null) {
+      await json(route, { code: 'P0001', message: c.actionFail }, 400); return;
+    }
+    if (fn === 'submit_document' || fn === 'return_document' || fn === 'void_document') { await route.fulfill({ status: 204, headers: CORS }); return; }
+    if (fn === 'approve_and_issue') { await json(route, 'INV-2026-0001'); return; }
+    if (fn === 'list_share_links') { await json(route, c.links); return; }
+    if (fn === 'create_share_link') {
+      const row = { link_id: 'L1', created_at: '2026-12-26T10:00:00Z', expires_at: (a.p_expires_at as string | null) ?? null, revoked_at: null, state: 'active', view_count: 0, last_viewed_at: null };
+      c.links = [row]; await json(route, { link_id: 'L1', token: 'ab'.repeat(32), expires_at: row.expires_at }); return;
+    }
+    if (fn === 'revoke_share_link') { c.links = c.links.map((l) => ({ ...l, state: 'revoked', revoked_at: '2026-12-26T11:00:00Z' })); await route.fulfill({ status: 204, headers: CORS }); return; }
     if (fn === 'list_sync_attention') { await json(route, c.attention); return; }
     if (fn === 'resolve_sync_intent') { c.attention = c.attention.filter((x) => x.id !== a.p_intent_id); await route.fulfill({ status: 204, headers: CORS }); return; }
     if (fn === 'list_owner_alerts') { await json(route, { unread: c.alerts.filter((x) => x.read_at === null).length, items: c.alerts }); return; }
@@ -405,5 +421,153 @@ test('A16 detail states: a failed call shows Retry and recovers; offline says so
     c.offline = true; await ctx.setOffline(true);
     await page.evaluate((id) => { window.location.hash = `#/documents/${id}`; }, ID1);
     await page.waitForSelector('text=You are offline. Connect to the internet to see this.');
+  } finally { await ctx.close(); }
+});
+
+const buttons = (page: Page) => page.locator('section[aria-labelledby="actions-h"] > p.row button').allInnerTexts();
+
+test('A17 which buttons show: Owner on each status, Staff by capability, and read-only mode keeps only Download', async () => {
+  const issued = detailBase(); const pending = detailBase({ id: ID2, status: 'pending_approval', number: null }); const draft = detailBase({ id: ID3, status: 'draft', number: null });
+  const details = { [ID1]: issued, [ID2]: pending, [ID3]: draft };
+  let cloud = newCloud({ details });
+  const go = async (page: Page, id: string) => {
+    const before = cloud.args.filter((x) => x.fn === 'get_document_detail').length;
+    await page.evaluate((x) => { window.location.hash = `#/documents/${x}`; }, id);
+    while (cloud.args.filter((x) => x.fn === 'get_document_detail').length === before) await page.waitForTimeout(20);
+    await page.waitForSelector('.timeline');
+  };
+  const owner = newCloud({ details }); cloud = owner; const a = await open(owner);
+  try {
+    await signIn(a.page);
+    await go(a.page, ID1); assert.deepEqual(await buttons(a.page), ['Share with the customer', 'Download PDF', 'Void']);
+    await go(a.page, ID2); assert.deepEqual(await buttons(a.page), ['Approve and issue', 'Return with a comment']);
+    await go(a.page, ID3); assert.deepEqual(await buttons(a.page), ['Approve and issue']);
+  } finally { await a.ctx.close(); }
+  const staff = newCloud({ owner: false, caps: ['draft.create_own'], details }); cloud = staff; const b = await open(staff);
+  try {
+    await signIn(b.page);
+    await go(b.page, ID3); assert.deepEqual(await buttons(b.page), ['Submit for approval']);
+    await go(b.page, ID2); assert.equal(await b.page.locator('section[aria-labelledby="actions-h"]').count(), 0, 'no buttons at all, not even a greyed one');
+    await go(b.page, ID1); assert.deepEqual(await buttons(b.page), ['Download PDF']);
+  } finally { await b.ctx.close(); }
+  const ro = newCloud({ mode: 'read_only', details }); cloud = ro; const r = await open(ro);
+  try {
+    await signIn(r.page);
+    await go(r.page, ID1); assert.deepEqual(await buttons(r.page), ['Download PDF']);
+    await go(r.page, ID2); assert.equal(await r.page.locator('section[aria-labelledby="actions-h"]').count(), 0);
+  } finally { await r.ctx.close(); }
+});
+
+test('A18 submit, approve and issue, return and void call the right function with the right id, ask for a reason first, and reload the page', async () => {
+  const c = newCloud({ details: { [ID1]: detailBase(), [ID2]: detailBase({ id: ID2, status: 'pending_approval', number: null }), [ID3]: detailBase({ id: ID3, status: 'draft', number: null }) } });
+  const { ctx, page } = await open(c);
+  const go = async (id: string) => { await page.evaluate((x) => { window.location.hash = `#/documents/${x}`; }, id); await page.waitForSelector('section[aria-labelledby="actions-h"]'); };
+  const calls = (fn: string) => c.args.filter((x) => x.fn === fn).map((x) => x.a);
+  try {
+    await signIn(page);
+    await go(ID2);
+    await page.getByRole('button', { name: 'Return with a comment' }).click();
+    const dialog = page.getByRole('dialog');
+    await dialog.waitFor();
+    assert.equal(await dialog.getByRole('button', { name: 'Return it' }).isDisabled(), true, 'no reason, no button');
+    assert.equal(await page.evaluate(() => document.activeElement?.id), 'return-reason', 'focus goes to the reason box');
+    await dialog.getByLabel('Reason').fill('   ');
+    assert.equal(await dialog.getByRole('button', { name: 'Return it' }).isDisabled(), true, 'spaces only is not a reason');
+    await dialog.getByLabel('Reason').fill('Wrong customer address');
+    await dialog.getByRole('button', { name: 'Return it' }).click();
+    await page.waitForSelector('text=Returned with your comment.');
+    assert.deepEqual(calls('return_document'), [{ p_id: ID2, p_reason: 'Wrong customer address' }]);
+    assert.ok(c.args.filter((x) => x.fn === 'get_document_detail').length >= 2, 'the page was loaded again');
+    await page.waitForSelector('.timeline');
+    await page.getByRole('button', { name: 'Approve and issue' }).click();
+    await page.getByRole('dialog').getByRole('button', { name: 'Approve and issue' }).click();
+    await page.waitForSelector('text=Approved and issued as INV-2026-0001.');
+    assert.deepEqual(calls('approve_and_issue'), [{ p_id: ID2 }]);
+    await go(ID1);
+    await page.getByRole('button', { name: 'Void' }).click();
+    await page.getByRole('dialog').getByLabel('Reason').fill('Issued by mistake');
+    await page.getByRole('dialog').getByRole('button', { name: 'Void it' }).click();
+    await page.waitForSelector('text=Voided.');
+    assert.deepEqual(calls('void_document'), [{ p_id: ID1, p_reason: 'Issued by mistake' }]);
+    assert.equal(c.args.some((x) => x.fn === 'submit_document'), false);
+  } finally { await ctx.close(); }
+  const s = newCloud({ owner: false, caps: ['draft.create_own'], details: { [ID3]: detailBase({ id: ID3, status: 'draft', number: null }) } }); const b = await open(s);
+  try {
+    await signIn(b.page);
+    await b.page.evaluate((x) => { window.location.hash = `#/documents/${x}`; }, ID3);
+    await b.page.getByRole('button', { name: 'Submit for approval' }).click();
+    await b.page.waitForSelector('text=Submitted. It now waits for approval.');
+    assert.deepEqual(s.args.filter((x) => x.fn === 'submit_document').map((x) => x.a), [{ p_id: ID3 }]);
+  } finally { await b.ctx.close(); }
+});
+
+test('A19 a refusal from the server is shown in plain words and nothing else changes; Escape closes a dialog without calling anything', async () => {
+  const c = newCloud({ details: { [ID2]: detailBase({ id: ID2, status: 'pending_approval', number: null }), [ID3]: detailBase({ id: ID3, status: 'draft', number: null }) }, actionFail: 'STATUS_NOT_ISSUABLE' });
+  const { ctx, page } = await open(c);
+  try {
+    await signIn(page);
+    await page.evaluate((x) => { window.location.hash = `#/documents/${x}`; }, ID2);
+    await page.getByRole('button', { name: 'Approve and issue' }).click();
+    await page.keyboard.press('Escape');
+    await page.waitForSelector('dialog:not([open])', { state: 'attached' });
+    assert.equal(c.args.some((x) => x.fn === 'approve_and_issue'), false, 'Escape calls nothing');
+    await page.getByRole('button', { name: 'Approve and issue' }).click();
+    await page.getByRole('dialog').getByRole('button', { name: 'Approve and issue' }).click();
+    await page.waitForSelector('text=This document is not waiting for approval any more. Reload the page.');
+    assert.equal(c.args.filter((x) => x.fn === 'approve_and_issue').length, 1);
+  } finally { await ctx.close(); }
+  const s = newCloud({ owner: false, caps: ['draft.create_own'], details: { [ID3]: detailBase({ id: ID3, status: 'draft', number: null }) }, actionFail: 'NOT_YOUR_DRAFT' }); const b = await open(s);
+  try {
+    await signIn(b.page);
+    await b.page.evaluate((x) => { window.location.hash = `#/documents/${x}`; }, ID3);
+    await b.page.getByRole('button', { name: 'Submit for approval' }).click();
+    await b.page.waitForSelector('text=Only the person who made this draft can submit it.');
+  } finally { await b.ctx.close(); }
+});
+
+test('A20 share: the link is built from the token after #, WhatsApp and copy are offered, the old link can be turned off; the PDF link opens; PDF errors are worded', async () => {
+  const c = newCloud({ details: { [ID1]: detailBase() }, links: [{ link_id: 'L0', created_at: '2026-12-20T10:00:00Z', expires_at: null, revoked_at: null, state: 'active', view_count: 2, last_viewed_at: '2026-12-21T10:00:00Z' }] });
+  const { ctx, page } = await open(c);
+  try {
+    await ctx.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: new URL(BASE).origin });
+    await signIn(page);
+    await page.evaluate((x) => { window.location.hash = `#/documents/${x}`; }, ID1);
+    await page.getByRole('button', { name: 'Share with the customer' }).click();
+    await page.waitForSelector('text=Opened 2 times');
+    await page.getByLabel('Link works for').selectOption('7');
+    await page.getByRole('button', { name: 'Create link' }).click();
+    const input = page.locator('#share-link'); await input.waitFor();
+    const link = await input.inputValue();
+    assert.equal(link, `${new URL('../share/', BASE).href}#${'ab'.repeat(32)}`);
+    const made = c.args.find((x) => x.fn === 'create_share_link')?.a as { p_document_id: string; p_expires_at: string };
+    assert.equal(made.p_document_id, ID1);
+    const days = (Date.parse(made.p_expires_at) - Date.now()) / 86_400_000; assert.ok(days > 6.99 && days < 7.01, String(days));
+    const wa = await page.getByRole('link', { name: 'Send on WhatsApp' }).getAttribute('href');
+    assert.ok(wa?.startsWith('https://wa.me/?text=') && decodeURIComponent(wa).includes(link) && decodeURIComponent(wa).includes('invoice INV-2026-0001'), String(wa));
+    assert.equal(await page.getByRole('link', { name: 'Send on WhatsApp' }).getAttribute('rel'), 'noopener noreferrer');
+    await page.getByRole('button', { name: 'Copy link' }).click();
+    await page.waitForSelector('text=Copied.');
+    assert.equal(await page.evaluate(() => navigator.clipboard.readText()), link);
+    await page.getByRole('button', { name: 'Turn this link off' }).click();
+    await page.waitForSelector('text=Turned off');
+    assert.deepEqual(c.args.filter((x) => x.fn === 'revoke_share_link').map((x) => x.a), [{ p_link_id: 'L1' }]);
+    assert.equal(await page.locator('#share-link').count(), 0, 'the token is forgotten once its link is turned off');
+    await page.getByRole('button', { name: 'Close' }).click();
+    await page.getByRole('button', { name: 'Share with the customer' }).click();
+    assert.equal(await page.locator('#share-link').count(), 0, 'closing the panel forgets the token');
+    await page.keyboard.press('Escape');
+    await page.getByRole('button', { name: 'Download PDF' }).click();
+    const open1 = page.getByRole('link', { name: 'Open INV-2026-0001.pdf' }); await open1.waitFor();
+    assert.equal(await open1.getAttribute('href'), 'https://files.test/signed/INV-2026-0001.pdf?t=abc');
+    assert.deepEqual(c.args.find((x) => x.fn === 'pdf-link')?.a, { kind: 'document', document_id: ID1 });
+    c.pdfStatus = 409;
+    await page.getByRole('button', { name: 'Download PDF' }).click();
+    await page.waitForSelector('text=The PDF is still being prepared. Try again in a minute.');
+    assert.equal(await page.getByRole('link', { name: 'Open INV-2026-0001.pdf' }).count(), 0, 'an old link is not left on screen after a failure');
+    c.pdfStatus = 403;
+    await page.getByRole('button', { name: 'Download PDF' }).click();
+    await page.waitForSelector('text=You do not have permission to download this.');
+    const stored = await page.evaluate(() => JSON.stringify({ ...localStorage }) + JSON.stringify({ ...sessionStorage }) + document.cookie);
+    assert.ok(!stored.includes('ab'.repeat(32)) && !stored.includes(TOKEN), 'no token or share token in browser storage');
   } finally { await ctx.close(); }
 });
