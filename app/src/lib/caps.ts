@@ -2,12 +2,13 @@
 import type { Session } from './model.ts';
 import type { MenuRoute } from './route.ts';
 
-export interface NavItem { route: MenuRoute; label: string; needs: string | 'owner' | null; }
+export interface NavItem { route: MenuRoute; label: string; needs: string | readonly string[] | 'owner' | null; }
 
 export const NAV: readonly NavItem[] = [
   { route: 'home', label: 'Home', needs: null },
   { route: 'documents', label: 'Documents', needs: null },
   { route: 'approvals', label: 'Approvals', needs: 'documents.approve_issue' },
+  { route: 'payments', label: 'Payments', needs: ['payments.record_evidence', 'payments.confirm'] },
   { route: 'waybills', label: 'Waybills', needs: null },
   { route: 'attention', label: 'Needs attention', needs: null },
   { route: 'alerts', label: 'Alerts', needs: 'owner' },
@@ -17,8 +18,9 @@ export const NAV: readonly NavItem[] = [
 export const can = (s: Session, code: string): boolean => s.isOwner || s.caps.includes(code);
 
 /** A control the person may not use is not drawn at all (it is not greyed out). */
-export function allowed(s: Session, needs: string | null): boolean {
+export function allowed(s: Session, needs: NavItem['needs']): boolean {
   if (needs === null) return true;
+  if (typeof needs !== 'string') return needs.some((code) => can(s, code));
   if (needs === 'owner') return s.isOwner;
   return can(s, needs);
 }
