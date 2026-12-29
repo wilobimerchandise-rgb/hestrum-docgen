@@ -52,9 +52,10 @@ test('F4 routes: known pages, the home page, and anything else is not found', ()
 
 test('F5 who sees what: the menu follows the role, hidden means not drawn, and writing needs full access', () => {
   const owner = session({ isOwner: true, roleName: 'Owner' });
-  assert.deepEqual(visibleNav(owner).map((n) => n.route), ['home', 'documents', 'waybills', 'attention', 'alerts', 'settings']);
+  assert.deepEqual(visibleNav(owner).map((n) => n.route), ['home', 'documents', 'approvals', 'waybills', 'attention', 'alerts', 'settings']);
   assert.deepEqual(visibleNav(session()).map((n) => n.route), ['home', 'documents', 'waybills', 'attention']);
   assert.deepEqual(visibleNav(session({ caps: ['settings.manage'] })).map((n) => n.route), ['home', 'documents', 'waybills', 'attention', 'settings'], 'a capability, not the title, opens Settings');
+  assert.deepEqual(visibleNav(session({ caps: ['documents.approve_issue'] })).map((n) => n.route), ['home', 'documents', 'approvals', 'waybills', 'attention'], 'a person who may approve sees Approvals without being the Owner');
   assert.equal(can(owner, 'anything.at.all'), true);
   assert.equal(can(session({ caps: ['reports.view'] }), 'reports.view'), true);
   assert.equal(can(session({ caps: ['reports.view'] }), 'reports.export'), false);
