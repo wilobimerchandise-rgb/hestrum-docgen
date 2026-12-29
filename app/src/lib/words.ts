@@ -28,3 +28,35 @@ export const TIMELINE: Record<string, string> = {
   created: 'Created', submitted: 'Submitted for approval', issued: 'Approved and issued', share_link_created: 'Share link created', share_link_revoked: 'Share link turned off',
   customer_viewed: 'Opened by the customer', payment_confirmed: 'Payment confirmed', payment_reversed: 'Payment reversed', voided: 'Voided',
 };
+
+// What the person is told when an action is refused. The server's own code is shown in brackets when it is one we have no words for.
+export const ACTION_ERRORS: Record<string, string> = {
+  NOT_YOUR_DRAFT: 'Only the person who made this draft can submit it.',
+  STATUS_NOT_SUBMITTABLE: 'This document is no longer a draft, so it cannot be submitted. Reload the page.',
+  STATUS_NOT_ISSUABLE: 'This document is not waiting for approval any more. Reload the page.',
+  STATUS_NOT_RETURNABLE: 'This document is not waiting for approval any more. Reload the page.',
+  STATUS_NOT_VOIDABLE: 'Only an issued document can be voided. Reload the page.',
+  REASON_REQUIRED: 'Write a reason first.',
+  CAPABILITY_DENIED: 'You do not have permission to do this.',
+  OVER_CAP: 'This document is above the amount you may approve. Ask the Owner.',
+  DOCUMENT_NOT_FOUND: 'This document does not exist, or you cannot see it.',
+  DOCUMENT_NOT_SHAREABLE: 'Only an issued document can be shared.',
+  PDF_NOT_READY: 'The PDF is still being prepared. Try again in a minute.',
+  EXPIRY_INVALID: 'The expiry date must be in the future.',
+  LINK_NOT_FOUND: 'That link does not exist, or it is not yours to turn off.',
+  LINK_ALREADY_REVOKED: 'That link is already turned off.',
+  ACCESS_READ_ONLY: 'Your subscription is read-only, so changes are switched off.',
+  VAT_COMPLIANCE_MISSING: 'The VAT details in Settings are not complete.',
+  BANK_DETAILS_MISSING: 'The bank details in Settings are not complete.',
+  ADDRESS_REQUIRED: 'The business address in Settings is not complete.',
+  SETTINGS_MISSING: 'The business settings are not complete.',
+  TOTAL_NOT_ABOVE_ZERO: 'The total must be more than zero.',
+};
+export const actionError = (kind: string, code: string | null): string => {
+  if (kind === 'offline') return 'You are offline. Connect to the internet and try again.';
+  if (kind === 'mfa') return 'This needs a fresh sign-in with your code. Sign out, sign in again and retry.';
+  if (kind === 'blocked') return 'Your subscription does not allow changes right now.';
+  if (code !== null && ACTION_ERRORS[code] !== undefined) return ACTION_ERRORS[code]!;
+  if (kind === 'denied') return ACTION_ERRORS.CAPABILITY_DENIED!;
+  return code === null ? 'That did not work. Try again.' : `The server refused this (${code}).`;
+};
