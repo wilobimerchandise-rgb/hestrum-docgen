@@ -1,10 +1,10 @@
 // The app's address is the part after #, so it works from any plain file host with no server rules.
 // A document is opened at #/documents/<id>. The id must look exactly like the ids the server makes, or the address is "not found".
-export type RouteName = 'home' | 'documents' | 'document' | 'waybills' | 'attention' | 'alerts' | 'settings' | 'notfound';
+export type RouteName = 'home' | 'documents' | 'document' | 'approvals' | 'waybills' | 'attention' | 'alerts' | 'settings' | 'notfound';
 /** The routes that have a fixed address and a menu entry. */
 export type MenuRoute = Exclude<RouteName, 'notfound' | 'document'>;
 
-const KNOWN: ReadonlySet<string> = new Set(['documents', 'waybills', 'attention', 'alerts', 'settings']);
+const KNOWN: ReadonlySet<string> = new Set(['documents', 'approvals', 'waybills', 'attention', 'alerts', 'settings']);
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const pathOf = (hash: string): string => hash.replace(/^#\/?/, '').split(/[?#]/)[0] ?? '';
 
