@@ -24,10 +24,28 @@ export function shortDate(value: unknown): string {
   return `${m[3]} ${SHORT[month - 1]} ${m[1]}`;
 }
 
+/** Quantity held in thousandths: "2000" -> "2", "2500" -> "2.5", "1250" -> "1.25", "500" -> "0.5". Anything that is not a whole number of thousandths gives "–". */
+export function qty(milli: unknown): string {
+  if (typeof milli !== 'string' || !/^[0-9]{1,15}$/.test(milli)) return '\u2013';
+  const digits = milli.padStart(4, '0');
+  const whole = digits.slice(0, -3).replace(/^0+(?=\d)/, '');
+  const frac = digits.slice(-3).replace(/0+$/, '');
+  return frac === '' ? whole : `${whole}.${frac}`;
+}
+
 /** The Lagos calendar day of a moment, as YYYY-MM-DD. */
 export function lagosDay(ms: number): string {
   const parts = new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Lagos', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(ms));
   return parts;
+}
+
+/** A moment as "24 Sep 2026, 14:05", read in Lagos time. A value that is not a moment gives "–". */
+export function shortDateTime(value: unknown): string {
+  if (typeof value !== 'string') return '\u2013';
+  const ms = Date.parse(value);
+  if (!Number.isFinite(ms)) return '\u2013';
+  const time = new Intl.DateTimeFormat('en-GB', { timeZone: 'Africa/Lagos', hour: '2-digit', minute: '2-digit', hour12: false }).format(new Date(ms));
+  return `${shortDate(lagosDay(ms))}, ${time}`;
 }
 
 /** Whole days from one YYYY-MM-DD to another (later minus earlier). */
