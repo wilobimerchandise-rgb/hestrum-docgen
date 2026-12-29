@@ -7,6 +7,7 @@ export interface NavItem { route: MenuRoute; label: string; needs: string | 'own
 export const NAV: readonly NavItem[] = [
   { route: 'home', label: 'Home', needs: null },
   { route: 'documents', label: 'Documents', needs: null },
+  { route: 'approvals', label: 'Approvals', needs: 'documents.approve_issue' },
   { route: 'waybills', label: 'Waybills', needs: null },
   { route: 'attention', label: 'Needs attention', needs: null },
   { route: 'alerts', label: 'Alerts', needs: 'owner' },
