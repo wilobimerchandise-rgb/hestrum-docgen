@@ -28,6 +28,9 @@ export interface DocDetail {
   payments: DetailPayment[]; applied: DetailApplied[]; timeline: TimelineEvent[];
 }
 
+export interface ShareLink { linkId: string; createdAt: string; expiresAt: string | null; revokedAt: string | null; state: 'active' | 'expired' | 'revoked'; views: number; lastViewedAt: string | null; }
+export interface ShareCreated { linkId: string; token: string; expiresAt: string | null; }
+
 type Rec = Record<string, unknown>;
 const rec = (v: unknown): Rec | null => (typeof v === 'object' && v !== null && !Array.isArray(v) ? (v as Rec) : null);
 const str = (v: unknown): string | null => (typeof v === 'string' ? v : null);
@@ -196,4 +199,26 @@ export function parseDocDetail(v: unknown): DocDetail | null {
     po: po ?? null, notes: notes ?? null, sourceId: sourceId ?? null, sourceNumber: sourceNumber ?? null, createdBy: createdBy ?? null, issuedBy: issuedBy ?? null,
     voidReason: voidReason ?? null, voidedAt: voidedAt ?? null, vatEnabled: vat.enabled, vatRateBp: rate, lines, totals, position, payments, applied, timeline,
   };
+}
+
+/** The answer to create_share_link. The token is shown once and must be 64 lower-case hex characters, as the server makes it. */
+export function parseShareCreated(v: unknown): ShareCreated | null {
+  const o = rec(v); if (!o) return null;
+  const linkId = str(o.link_id); const token = str(o.token); const expiresAt = optStr(o.expires_at);
+  if (linkId === null || token === null || !/^[0-9a-f]{64}$/.test(token) || expiresAt === undefined) return null;
+  return { linkId, token, expiresAt };
+}
+
+export function parseShareLinks(v: unknown): ShareLink[] | null {
+  if (!Array.isArray(v)) return null;
+  const out: ShareLink[] = [];
+  for (const it of v) {
+    const r = rec(it); if (!r) return null;
+    const linkId = str(r.link_id); const createdAt = str(r.created_at); const expiresAt = optStr(r.expires_at); const revokedAt = optStr(r.revoked_at);
+    const views = count(r.view_count); const last = optStr(r.last_viewed_at);
+    const state = r.state === 'active' || r.state === 'expired' || r.state === 'revoked' ? r.state : null;
+    if (linkId === null || createdAt === null || expiresAt === undefined || revokedAt === undefined || views === null || last === undefined || state === null) return null;
+    out.push({ linkId, createdAt, expiresAt, revokedAt, state, views, lastViewedAt: last });
+  }
+  return out;
 }
