@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import { useApp } from '../state/session.tsx';
 import { useQuery } from '../state/query.ts';
 import { QueryView } from '../components/QueryView.tsx';
@@ -5,6 +6,7 @@ import { naira, plural, qty, shortDate, shortDateTime } from '../lib/fmt.ts';
 import { documentHref, hrefFor } from '../lib/route.ts';
 import { parseDocDetail } from '../lib/model.ts';
 import type { DocDetail, TimelineEvent } from '../lib/model.ts';
+import { DocumentActions } from './DocumentActions.tsx';
 import { DOC_TYPE, METHOD, PAYMENT, PAY_STATUS, STATUS, TIMELINE, humanise, label } from '../lib/words.ts';
 
 const hasMoney = (k: string | null): k is string => k !== null && k !== '0';
@@ -37,7 +39,7 @@ function Facts({ d }: { d: DocDetail }) {
   );
 }
 
-function Body({ d }: { d: DocDetail }) {
+function Body({ d, onChanged }: { d: DocDetail; onChanged: (message: string) => void }) {
   const t = d.totals;
   return (
     <>
@@ -47,6 +49,7 @@ function Body({ d }: { d: DocDetail }) {
         {d.position?.overdue && <span className="tag danger">Overdue</span>}
       </p>
       <Facts d={d} />
+      <DocumentActions d={d} onChanged={onChanged} />
       {d.status === 'void' && <p className="banner danger" role="status"><strong>Void. </strong>{d.voidReason ?? 'No reason was recorded.'}{d.voidedAt ? ` (${shortDateTime(d.voidedAt)})` : ''}</p>}
 
       <h2>{d.lines.length > 0 ? 'Lines' : 'Details'}</h2>
@@ -131,15 +134,18 @@ export function DocumentDetail({ id }: { id: string | null }) {
     (signal) => (id === null ? Promise.resolve({ ok: false as const, kind: 'error' as const, code: 'DOCUMENT_NOT_FOUND' }) : rpc('get_document_detail', { p_id: id }, parseDocDetail, signal)),
     [rpc, id],
   );
+  const [notice, setNotice] = useState('');
+  const changed = (message: string) => { setNotice(message); reload(); };
   const title = state.status === 'ready' ? `${label(DOC_TYPE, state.data.docType)} ${state.data.number ?? '(draft)'}` : 'Document';
   const missing = state.status === 'error' && state.code === 'DOCUMENT_NOT_FOUND';
   return (
     <>
       <p><a className="btn" href={hrefFor('documents')}>&larr; All documents</a></p>
       <h1 tabIndex={-1}>{title}</h1>
+      <p className="banner info" role="status" hidden={notice === ''}>{notice}</p>
       {missing
         ? <p className="state" role="alert">This document does not exist, or you cannot see it.</p>
-        : <QueryView state={state} onRetry={reload} isEmpty={() => false} empty="">{(d) => <Body d={d} />}</QueryView>}
+        : <QueryView state={state} onRetry={reload} isEmpty={() => false} empty="">{(d) => <Body d={d} onChanged={changed} />}</QueryView>}
     </>
   );
 }
