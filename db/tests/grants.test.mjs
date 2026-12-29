@@ -100,6 +100,7 @@ await t('G2 signed-in people can run exactly these 103 functions: Owner and Staf
     "duplicate_waybill(uuid)",
     "export_csv(text)",
     "fresh_mfa(integer)",
+    "get_document_detail(uuid)",
     "get_settings()",
     "get_my_session()",
     "get_signature_settings()",
@@ -184,7 +185,7 @@ await t('G2 signed-in people can run exactly these 103 functions: Owner and Staf
   const open = names(rows, 'auth');
   assert.deepEqual(open.filter((x) => !allowed.includes(x)), [], 'open to signed-in people but not on the list');
   assert.deepEqual(allowed.filter((x) => !open.includes(x)), [], 'on the list but not open');
-  assert.equal(open.length, 105);
+  assert.equal(open.length, 106);
   for (const closed of ['write_audit', 'role_snapshot', 'require_fresh_mfa']) {
     assert.ok(rows.some((r) => r.name === closed), `${closed} should exist`);
     assert.ok(!rows.some((r) => r.name === closed && (r.auth || r.anon)), `${closed} is open`);
