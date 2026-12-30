@@ -5,11 +5,13 @@ import assert from 'node:assert/strict';
 import { naira, shortDate, shortDateTime, qty, daysBetween, lagosDay, plural } from '../src/lib/fmt.ts';
 import { parseRoute, hrefFor, documentHref, documentIdFromHash, customerHref, customerIdFromHash } from '../src/lib/route.ts';
 import { NAV, allowed, can, canWrite, documentActions, visibleNav } from '../src/lib/caps.ts';
-import { parseSession, parseBanner, parseDashboard, parseDocPage, parseWaybillPage, parseAttention, parseAlerts, parseDocDetail, parseShareCreated, parseShareLinks, parseCustomerHits, parseCustomerOverview, parseCustomerPage, parseCustomerId, parsePendingPayments, parseOpenInvoices, parsePaymentId, parseConfirmed } from '../src/lib/model.ts';
+import { parseSession, parseBanner, parseDashboard, parseDocPage, parseWaybillPage, parseAttention, parseAlerts, parseDocDetail, parseShareCreated, parseShareLinks, parseCustomerHits, parseImportBatches, parseImportCommitted, parseImportPreview, parseImportReversed, parseCustomerOverview, parseCustomerPage, parseCustomerId, parsePendingPayments, parseOpenInvoices, parsePaymentId, parseConfirmed } from '../src/lib/model.ts';
 import type { Session } from '../src/lib/model.ts';
 import { classify, createRpc } from '../src/lib/rpc.ts';
 import { customerError, actionError, describeAttention, humanise, label, STATUS } from '../src/lib/words.ts';
 import { ALLOCATION_WORDS, checkAllocation, koboToInput, leftToPlace, nairaToKobo, spread } from '../src/lib/payments.ts';
+import { csvProblem, errorReportCsv, importError, neutraliseCell, problemLines, rowReason, sourceName } from '../src/lib/importing.ts';
+import { parseCustomerCsv } from '../../web/import/customer-csv.js';
 import { EMPTY_FIELDS, fieldsProblem, fieldsToArgs, ngPhone, reminderText, sameCustomer, telHref, whatsappTo } from '../src/lib/customers.ts';
 import { expiryFromDays, requestPdfLink, shareUrl, whatsappShare } from '../src/lib/share.ts';
 import { readConfig } from '../src/config.ts';
@@ -481,4 +483,93 @@ test('K19 customer answers from the server are checked: money must be whole kobo
   assert.equal(parseCustomerOverview({ customer: { ...cust, billing_address: null }, balance: null }), null);
   for (const bad of [{ owed: '300', overdue: '0', open_invoices: 1, invoices: [{ ...inv, balance: 300 }] }, { owed: '-1', overdue: '0', open_invoices: 0, invoices: [] }, { owed: '1', overdue: '0', open_invoices: 0, invoices: [{ ...inv, overdue: 'x' }] }, { owed: '1', overdue: '0', open_invoices: 0 }]) assert.equal(parseCustomerOverview({ customer: cust, balance: bad }), null);
   assert.equal(parseCustomerId(CID), CID); assert.equal(parseCustomerId('x'), null); assert.equal(parseCustomerId(null), null);
+});
+
+test('K20 file problems are explained in words, with the line and the columns, and every refusal the reader can give has a sentence', () => {
+  const cases: Array<[Parameters<typeof csvProblem>[0], string]> = [
+    [{ ok: false, error: 'EMPTY_FILE' }, 'The file is empty.'],
+    [{ ok: false, error: 'NOT_TEXT' }, 'The file could not be read as text. Save it as a CSV file and choose it again.'],
+    [{ ok: false, error: 'FILE_TOO_LARGE' }, 'The file is too large. The limit is 2 million characters.'],
+    [{ ok: false, error: 'TOO_MANY_ROWS' }, 'The file has more than 1,000 customers. Split it into smaller files and import them one at a time.'],
+    [{ ok: false, error: 'NO_DATA_ROWS' }, 'The file has a header row but no customers under it.'],
+    [{ ok: false, error: 'UNTERMINATED_QUOTE', line: 7 }, 'A quotation mark that opens on line 7 is never closed. Nothing was read, so nothing can be shifted into the wrong column.'],
+    [{ ok: false, error: 'HEADER_MISSING', line: 1, columns: ['name', 'billing_address'] }, 'The first row must name these columns: name and billing address. Add them and choose the file again.'],
+    [{ ok: false, error: 'HEADER_DUPLICATE', line: 1, columns: ['phone'] }, 'The first row names the same column twice: phone. Keep one of them.'],
+    [{ ok: false, error: 'RAGGED_ROW', line: 4 }, 'Line 4 has more values than the first row has columns. Look for a comma inside a name or address that is not in quotation marks.'],
+  ];
+  for (const [f, words] of cases) assert.equal(csvProblem(f), words);
+  // The real reader gives exactly these refusals for these files.
+  assert.deepEqual(parseCustomerCsv('name,phone\nA,1'), { ok: false, error: 'HEADER_MISSING', line: 1, columns: ['billing_address'] });
+  assert.equal(parseCustomerCsv('name,billing_address\nA,"x')['error' as never], 'UNTERMINATED_QUOTE');
+});
+
+test('K21 row reasons: every server code has words, a repeated phone number names the line of the FILE, an unknown code is shown, not hidden', () => {
+  const lineOf = (n: number) => n + 10;
+  assert.equal(rowReason('NAME_REQUIRED', lineOf), 'The name is missing.');
+  assert.equal(rowReason('ADDRESS_REQUIRED', lineOf), 'The billing address is missing.');
+  assert.equal(rowReason('PHONE_INVALID', lineOf), 'The phone number is not a Nigerian number.');
+  assert.equal(rowReason('CONTROL_CHARACTER', lineOf), 'A value contains a hidden control character.');
+  assert.equal(rowReason('SAME_AS_ROW_3', lineOf), 'The same phone number as line 13 of your file.');
+  assert.equal(rowReason('SOMETHING_NEW', lineOf), 'Not accepted (SOMETHING_NEW).');
+});
+
+test('K22 the problem report: lines of the file (not row numbers), the written values, plain reasons, and nothing a spreadsheet could run', () => {
+  const preview = { total: 4, ok: 1, duplicateExisting: 1, duplicateInFile: 1, invalid: 1, noPhone: 0, hash: 'a'.repeat(64), rows: [
+    { row: 1, verdict: 'ok' as const, codes: [], warnings: [] },
+    { row: 2, verdict: 'invalid' as const, codes: ['NAME_REQUIRED', 'PHONE_INVALID'], warnings: [] },
+    { row: 3, verdict: 'duplicate_existing' as const, codes: [], warnings: [] },
+    { row: 4, verdict: 'duplicate_in_file' as const, codes: ['SAME_AS_ROW_1'], warnings: [] }] };
+  const rows = [
+    { name: 'A', billing_address: 'x', contact_person: null, phone: '0803', email: null, notes: null },
+    { name: null, billing_address: 'x', contact_person: null, phone: '12', email: null, notes: null },
+    { name: '@SUM(A1)', billing_address: 'x', contact_person: null, phone: '0803', email: null, notes: null },
+    { name: 'Say "hi", ok', billing_address: 'x', contact_person: null, phone: '0803', email: null, notes: null }];
+  const lines = [2, 4, 5, 9];
+  const items = problemLines(preview, rows, lines);
+  assert.deepEqual(items.map((i) => i.line), [4, 5, 9]);
+  assert.deepEqual(items.map((i) => i.reason), ['The name is missing. The phone number is not a Nigerian number.', 'A customer with this phone number is already saved.', 'The same phone number as line 2 of your file.']);
+  assert.deepEqual(items.map((i) => i.name), ['', '@SUM(A1)', 'Say "hi", ok']);
+  assert.equal(errorReportCsv(items), '\uFEFF' + [
+    '"Line in your file","Name","Phone","Result","Reason"',
+    '"4","","12","Has a problem","The name is missing. The phone number is not a Nigerian number."',
+    `"5","'@SUM(A1)","0803","Already a customer with this phone number","A customer with this phone number is already saved."`,
+    '"9","Say ""hi"", ok","0803","Repeated in this file","The same phone number as line 2 of your file."', ''].join('\r\n'));
+  for (const v of ['=1+1', '+1', '-1', '@x', '\tx', '\rx']) assert.equal(neutraliseCell(v), `'${v}`, JSON.stringify(v));
+  for (const v of ['Ada', '1 + 1', 'a=b', '']) assert.equal(neutraliseCell(v), v);
+  assert.equal(errorReportCsv([]), '\uFEFF"Line in your file","Name","Phone","Result","Reason"\r\n');
+  assert.deepEqual(problemLines({ ...preview, rows: [preview.rows[0]!] }, rows, lines), []);
+});
+
+test('K23 source names and import errors: control characters never travel, long names are cut, each server refusal tells the person what to do', () => {
+  assert.equal(sourceName('customers.csv'), 'customers.csv');
+  assert.equal(sourceName(' a\nb\u0000c.csv '), 'abc.csv');
+  assert.equal(sourceName('\n\t'), null);
+  assert.equal(sourceName('x'.repeat(300))?.length, 200);
+  assert.ok(importError('error', 'IMPORT_CHANGED').startsWith('The customers changed since the preview was made'));
+  assert.ok(importError('error', 'REVERSAL_BLOCKED').startsWith('Some of these customers already have an invoice or a payment'));
+  assert.ok(importError('mfa', 'MFA_REQUIRED').includes('choose the file again'));
+  assert.equal(importError('offline', null), actionError('offline', null));
+  assert.equal(importError('denied', 'CAPABILITY_DENIED'), 'You do not have permission to do this.');
+  assert.equal(importError('error', 'SURPRISE_CODE'), 'The server refused this (SURPRISE_CODE).');
+});
+
+test('K24 import answers from the server are checked: counts must add up, every row once and in order, a hash must look like a hash', () => {
+  const row = (n: number, verdict: string, codes: string[] = [], warnings: string[] = []) => ({ row: n, verdict, codes, warnings, normalized: null });
+  const good = { total: 3, ok: 1, duplicate_existing: 1, duplicate_in_file: 0, invalid: 1, hash: 'b'.repeat(64), rows: [row(1, 'ok', [], ['NO_PHONE']), row(2, 'duplicate_existing'), row(3, 'invalid', ['NAME_REQUIRED'])] };
+  const p = parseImportPreview(good);
+  assert.deepEqual([p?.total, p?.ok, p?.duplicateExisting, p?.invalid, p?.noPhone, p?.rows.length], [3, 1, 1, 1, 1, 3]);
+  for (const bad of [
+    { ...good, ok: 2 }, { ...good, total: 4 }, { ...good, hash: 'xyz' }, { ...good, rows: good.rows.slice(0, 2) },
+    { ...good, rows: [good.rows[1], good.rows[0], good.rows[2]] }, { ...good, rows: [row(1, 'maybe'), row(2, 'duplicate_existing'), row(3, 'invalid')] },
+    { ...good, rows: [row(1, 'ok'), row(2, 'ok'), row(3, 'invalid')] }, { ...good, total: 0, ok: 0, duplicate_existing: 0, invalid: 0, rows: [] }, null, 'x',
+  ]) assert.equal(parseImportPreview(bad), null, JSON.stringify(bad).slice(0, 60));
+  assert.deepEqual(parseImportCommitted({ batch_id: CID, imported: 2, skipped: 3 }), { batchId: CID, imported: 2, skipped: 3 });
+  for (const bad of [{ batch_id: CID, imported: 0, skipped: 3 }, { batch_id: 5, imported: 2, skipped: 0 }, { imported: 2, skipped: 0 }, null]) assert.equal(parseImportCommitted(bad), null);
+  assert.deepEqual(parseImportReversed({ batch_id: CID, deleted: 4 }), { batchId: CID, deleted: 4 });
+  assert.equal(parseImportReversed({ batch_id: CID }), null);
+  const b = { id: CID, source_name: null, created_at: '2026-12-20T09:30:00Z', row_count: 5, imported_count: 2, skipped: [{}, {}], status: 'committed', reversed_at: null, reverse_reason: null };
+  assert.deepEqual(parseImportBatches([b])?.[0], { id: CID, sourceName: null, createdAt: '2026-12-20T09:30:00Z', rowCount: 5, importedCount: 2, skippedCount: 2, status: 'committed', reversedAt: null, reverseReason: null });
+  assert.deepEqual(parseImportBatches([]), []);
+  for (const bad of [{ ...b, status: 'gone' }, { ...b, skipped: 'x' }, { ...b, row_count: 'x' }, { ...b, id: null }]) assert.equal(parseImportBatches([bad]), null);
+  assert.equal(parseImportBatches({}), null);
 });
