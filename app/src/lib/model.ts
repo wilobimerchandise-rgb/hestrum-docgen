@@ -313,3 +313,58 @@ export function parseCustomerOverview(v: unknown): CustomerOverview | null {
 
 /** The id answer of create_customer: a server id, nothing else. */
 export const parseCustomerId = (v: unknown): string | null => parsePaymentId(v);
+
+// --- Customer import (migration 0027) --------------------------------------------------------------------------------------------------------------
+export type ImportVerdict = 'ok' | 'duplicate_existing' | 'duplicate_in_file' | 'invalid';
+export interface ImportRowResult { row: number; verdict: ImportVerdict; codes: string[]; warnings: string[]; }
+export interface ImportPreview { total: number; ok: number; duplicateExisting: number; duplicateInFile: number; invalid: number; noPhone: number; hash: string; rows: ImportRowResult[]; }
+export interface ImportCommitted { batchId: string; imported: number; skipped: number; }
+export interface ImportBatch { id: string; sourceName: string | null; createdAt: string; rowCount: number; importedCount: number; skippedCount: number; status: 'committed' | 'reversed'; reversedAt: string | null; reverseReason: string | null; }
+
+const VERDICTS: readonly string[] = ['ok', 'duplicate_existing', 'duplicate_in_file', 'invalid'];
+const strings = (v: unknown): string[] | null => (Array.isArray(v) && v.every((x) => typeof x === 'string') ? (v as string[]) : null);
+
+/** The server's verdict on every row. Refused unless the counts add up to the total and every row is there once, in order: a short or shuffled answer must never be shown as a preview. */
+export function parseImportPreview(v: unknown): ImportPreview | null {
+  const o = rec(v); if (!o || !Array.isArray(o.rows)) return null;
+  const total = count(o.total); const ok = count(o.ok); const dx = count(o.duplicate_existing); const df = count(o.duplicate_in_file); const inv = count(o.invalid); const hash = str(o.hash);
+  if (total === null || ok === null || dx === null || df === null || inv === null || hash === null || !/^[0-9a-f]{64}$/.test(hash)) return null;
+  if (total < 1 || ok + dx + df + inv !== total || o.rows.length !== total) return null;
+  const rows: ImportRowResult[] = []; let noPhone = 0;
+  const seen = { ok: 0, duplicate_existing: 0, duplicate_in_file: 0, invalid: 0 };
+  for (let i = 0; i < o.rows.length; i++) {
+    const r = rec(o.rows[i]); if (!r) return null;
+    const row = count(r.row); const verdict = str(r.verdict); const codes = strings(r.codes); const warnings = strings(r.warnings);
+    if (row !== i + 1 || verdict === null || !VERDICTS.includes(verdict) || codes === null || warnings === null) return null;
+    seen[verdict as ImportVerdict] += 1;
+    if (warnings.includes('NO_PHONE')) noPhone += 1;
+    rows.push({ row, verdict: verdict as ImportVerdict, codes, warnings });
+  }
+  if (seen.ok !== ok || seen.duplicate_existing !== dx || seen.duplicate_in_file !== df || seen.invalid !== inv) return null;
+  return { total, ok, duplicateExisting: dx, duplicateInFile: df, invalid: inv, noPhone, hash, rows };
+}
+
+export function parseImportCommitted(v: unknown): ImportCommitted | null {
+  const o = rec(v); if (!o) return null;
+  const batchId = str(o.batch_id); const imported = count(o.imported); const skipped = count(o.skipped);
+  return batchId === null || imported === null || skipped === null || imported < 1 ? null : { batchId, imported, skipped };
+}
+
+export function parseImportBatches(v: unknown): ImportBatch[] | null {
+  if (!Array.isArray(v)) return null;
+  const out: ImportBatch[] = [];
+  for (const it of v) {
+    const r = rec(it); if (!r) return null;
+    const id = str(r.id); const source = optStr(r.source_name); const at = str(r.created_at); const rows = count(r.row_count); const imp = count(r.imported_count);
+    const status = str(r.status); const revAt = optStr(r.reversed_at); const why = optStr(r.reverse_reason);
+    if (id === null || source === undefined || at === null || rows === null || imp === null || !Array.isArray(r.skipped) || (status !== 'committed' && status !== 'reversed') || revAt === undefined || why === undefined) return null;
+    out.push({ id, sourceName: source, createdAt: at, rowCount: rows, importedCount: imp, skippedCount: r.skipped.length, status, reversedAt: revAt, reverseReason: why });
+  }
+  return out;
+}
+
+export function parseImportReversed(v: unknown): { batchId: string; deleted: number } | null {
+  const o = rec(v); if (!o) return null;
+  const batchId = str(o.batch_id); const deleted = count(o.deleted);
+  return batchId === null || deleted === null ? null : { batchId, deleted };
+}
