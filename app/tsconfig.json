@@ -4,5 +4,5 @@
     "strict": true, "erasableSyntaxOnly": true, "noEmit": true, "allowImportingTsExtensions": true, "allowJs": true, "checkJs": true,
     "skipLibCheck": true, "noUncheckedIndexedAccess": true, "noFallthroughCasesInSwitch": true, "types": ["node", "vite/client"]
   },
-  "include": ["src", "tests", "vite.config.ts", "../web/signature/auth.js"]
+  "include": ["src", "tests", "vite.config.ts", "../web/signature/auth.js", "../web/import/customer-csv.js"]
 }
