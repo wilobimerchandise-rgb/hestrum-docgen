@@ -6,6 +6,8 @@ import { Shell } from './components/Shell.tsx';
 import { Home } from './pages/Home.tsx';
 import { Documents } from './pages/Documents.tsx';
 import { Approvals } from './pages/Approvals.tsx';
+import { Customers } from './pages/Customers.tsx';
+import { CustomerDetail } from './pages/CustomerDetail.tsx';
 import { Payments } from './pages/Payments.tsx';
 import { Waybills } from './pages/Waybills.tsx';
 import { Attention } from './pages/Attention.tsx';
@@ -13,7 +15,7 @@ import { Alerts } from './pages/Alerts.tsx';
 import { Settings } from './pages/Settings.tsx';
 import { DocumentDetail } from './pages/DocumentDetail.tsx';
 import { allowed, NAV } from './lib/caps.ts';
-import { documentIdFromHash, parseRoute } from './lib/route.ts';
+import { customerIdFromHash, documentIdFromHash, parseRoute } from './lib/route.ts';
 import type { RouteName } from './lib/route.ts';
 
 const subscribe = (fn: () => void) => { window.addEventListener('hashchange', fn); return () => window.removeEventListener('hashchange', fn); };
@@ -30,7 +32,7 @@ export function App() {
   if (phase === 'failed' || session === null) return <FullPage kind="failed" />;
   if (session.mode === 'blocked') return <FullPage kind="blocked" />;
 
-  const gate = NAV.find((n) => n.route === route);
+  const gate = NAV.find((n) => n.route === (route === 'customer' ? 'customers' : route));
   const permitted = route === 'notfound' || gate === undefined || allowed(session, gate.needs);
   return (
     <Shell route={route}>
@@ -39,6 +41,8 @@ export function App() {
         : route === 'documents' ? <Documents />
         : route === 'document' ? <DocumentDetail id={documentIdFromHash(here)} />
         : route === 'approvals' ? <Approvals />
+        : route === 'customers' ? <Customers />
+        : route === 'customer' ? <CustomerDetail id={customerIdFromHash(here)} />
         : route === 'payments' ? <Payments />
         : route === 'waybills' ? <Waybills />
         : route === 'attention' ? <Attention />
