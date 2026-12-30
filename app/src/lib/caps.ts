@@ -8,6 +8,7 @@ export const NAV: readonly NavItem[] = [
   { route: 'home', label: 'Home', needs: null },
   { route: 'documents', label: 'Documents', needs: null },
   { route: 'approvals', label: 'Approvals', needs: 'documents.approve_issue' },
+  { route: 'customers', label: 'Customers', needs: 'customers.manage' },
   { route: 'payments', label: 'Payments', needs: ['payments.record_evidence', 'payments.confirm'] },
   { route: 'waybills', label: 'Waybills', needs: null },
   { route: 'attention', label: 'Needs attention', needs: null },
