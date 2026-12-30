@@ -7,6 +7,7 @@ import { Home } from './pages/Home.tsx';
 import { Documents } from './pages/Documents.tsx';
 import { Approvals } from './pages/Approvals.tsx';
 import { Customers } from './pages/Customers.tsx';
+import { CustomerImport } from './pages/CustomerImport.tsx';
 import { CustomerDetail } from './pages/CustomerDetail.tsx';
 import { Payments } from './pages/Payments.tsx';
 import { Waybills } from './pages/Waybills.tsx';
@@ -32,7 +33,7 @@ export function App() {
   if (phase === 'failed' || session === null) return <FullPage kind="failed" />;
   if (session.mode === 'blocked') return <FullPage kind="blocked" />;
 
-  const gate = NAV.find((n) => n.route === (route === 'customer' ? 'customers' : route));
+  const gate = NAV.find((n) => n.route === (route === 'customer' || route === 'customers-import' ? 'customers' : route));
   const permitted = route === 'notfound' || gate === undefined || allowed(session, gate.needs);
   return (
     <Shell route={route}>
@@ -42,6 +43,7 @@ export function App() {
         : route === 'document' ? <DocumentDetail id={documentIdFromHash(here)} />
         : route === 'approvals' ? <Approvals />
         : route === 'customers' ? <Customers />
+        : route === 'customers-import' ? <CustomerImport />
         : route === 'customer' ? <CustomerDetail id={customerIdFromHash(here)} />
         : route === 'payments' ? <Payments />
         : route === 'waybills' ? <Waybills />
