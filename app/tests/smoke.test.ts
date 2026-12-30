@@ -39,16 +39,17 @@ after(async () => { await browser.close(); server.closeAllConnections(); await n
 interface Cloud {
   owner: boolean; caps: string[]; mode: 'full' | 'read_only' | 'blocked'; bannerShow: boolean; graceEnds: string | null; sessionStatus: number;
   docs: Array<Record<string, unknown>>; waybills: Array<Record<string, unknown>>; attention: Array<Record<string, unknown>>; alerts: Array<Record<string, unknown>>;
-  details: Record<string, unknown>; detailFails: number; actionFail: string | null; confirmFail: string | null; customers: Array<Record<string, unknown>>; pending: Array<Record<string, unknown>>; openInvoices: Array<Record<string, unknown>>; links: Array<Record<string, unknown>>; pdfStatus: number; listFails: number; listStatus: number; offline: boolean; log: string[]; args: Array<{ fn: string; a: Record<string, unknown> }>;
+  details: Record<string, unknown>; detailFails: number; actionFail: string | null; confirmFail: string | null; customers: Array<Record<string, unknown>>; pending: Array<Record<string, unknown>>; customerRows: Array<Record<string, unknown>>; overviews: Record<string, unknown>; createFail: string | null; openInvoices: Array<Record<string, unknown>>; links: Array<Record<string, unknown>>; pdfStatus: number; listFails: number; listStatus: number; offline: boolean; log: string[]; args: Array<{ fn: string; a: Record<string, unknown> }>;
 }
 const doc = (i: number, over: Record<string, unknown> = {}) => ({ id: `d${i}`, doc_type: 'invoice', number: `INV-2026-${String(i).padStart(4, '0')}`, status: 'issued', customer: { id: 'c', name: `Customer ${i}` },
   issue_date: '2026-12-01', due_date: '2026-12-15', total: String(150000 * i), balance: String(50000 * i), payment_state: 'partially_paid', overdue: false, po_reference: null, created_by_name: 'Ada', ...over });
 const newCloud = (over: Partial<Cloud> = {}): Cloud => ({ owner: true, caps: ['reports.view'], mode: 'full', bannerShow: false, graceEnds: null, sessionStatus: 200,
-  docs: [doc(1), doc(2, { overdue: true })], waybills: [], attention: [], alerts: [], details: {}, detailFails: 0, actionFail: null, confirmFail: null, customers: [], pending: [], openInvoices: [], links: [], pdfStatus: 200, listFails: 0, listStatus: 400, offline: false, log: [], args: [], ...over });
+  docs: [doc(1), doc(2, { overdue: true })], waybills: [], attention: [], alerts: [], details: {}, detailFails: 0, actionFail: null, confirmFail: null, customers: [], pending: [], customerRows: [], overviews: {}, createFail: null, openInvoices: [], links: [], pdfStatus: 200, listFails: 0, listStatus: 400, offline: false, log: [], args: [], ...over });
 
 const json = (route: Route, body: unknown, status = 200) => route.fulfill({ status, headers: { ...CORS, 'content-type': 'application/json' }, body: JSON.stringify(body) });
 const tokenAnswer = () => ({ access_token: TOKEN, refresh_token: 'refresh-1', expires_in: 3600, user: { factors: [{ id: FACTOR, factor_type: 'totp', status: 'verified' }] } });
 
+const NEWC = '6c000000-0000-4000-8000-0000000000ff';
 async function open(c: Cloud, width = 375): Promise<{ ctx: BrowserContext; page: Page }> {
   const ctx = await browser.newContext({ viewport: { width, height: 800 } });
   await ctx.route(/^https:\/\/proj\.test\//, async (route) => {
@@ -115,6 +116,22 @@ async function open(c: Cloud, width = 375): Promise<{ ctx: BrowserContext; page:
     if (fn === 'list_owner_alerts') { await json(route, { unread: c.alerts.filter((x) => x.read_at === null).length, items: c.alerts }); return; }
     if (fn === 'mark_all_alerts_read') { c.alerts = c.alerts.map((x) => ({ ...x, read_at: '2026-12-22T10:00:00Z' })); await route.fulfill({ status: 204, headers: CORS }); return; }
     if (fn === 'mark_alert_read') { c.alerts = c.alerts.map((x) => (x.id === a.p_id ? { ...x, read_at: '2026-12-22T10:00:00Z' } : x)); await route.fulfill({ status: 204, headers: CORS }); return; }
+    if (fn === 'list_customers') {
+      const q = String(a.p_query ?? '').toLowerCase();
+      const rows = c.customerRows.filter((x) => String(x.name).toLowerCase().includes(q) && (a.p_owing_only !== true || x.owed !== '0'));
+      const off = Number(a.p_offset ?? 0); const lim = Number(a.p_limit ?? 20);
+      await json(route, { total: rows.length, limit: lim, offset: off, items: rows.slice(off, off + lim) }); return;
+    }
+    if (fn === 'customer_overview') {
+      const o = c.overviews[String(a.p_id)];
+      if (o === undefined) { await json(route, { code: 'P0001', message: 'CUSTOMER_NOT_FOUND' }, 400); return; }
+      await json(route, o); return;
+    }
+    if (fn === 'create_customer') {
+      if (c.createFail !== null) { await json(route, { code: 'P0001', message: c.createFail }, 400); return; }
+      await json(route, NEWC); return;
+    }
+    if (fn === 'update_customer') { await route.fulfill({ status: 204, headers: CORS }); return; }
     await json(route, { message: 'unknown' }, 404);
   });
   const page = await ctx.newPage();
@@ -130,11 +147,11 @@ async function signIn(page: Page, password = 'right') {
 const menu = (page: Page) => page.locator('nav[aria-label="Main"] a').allInnerTexts();
 const text = (page: Page) => page.locator('body').innerText();
 
-test('A1 the Owner signs in with the code, sees all six menu items and the Home numbers in naira', async () => {
+test('A1 the Owner signs in with the code, sees every menu item and the Home numbers in naira', async () => {
   const c = newCloud(); const { ctx, page } = await open(c);
   try {
     await signIn(page);
-    assert.deepEqual(await menu(page), ['Home', 'Documents', 'Approvals', 'Payments', 'Waybills', 'Needs attention', 'Alerts', 'Settings']);
+    assert.deepEqual(await menu(page), ['Home', 'Documents', 'Approvals', 'Customers', 'Payments', 'Waybills', 'Needs attention', 'Alerts', 'Settings']);
     await page.waitForSelector('.tiles');
     const t = await text(page);
     for (const want of ['₦250,000.00', '₦10,500.00', '3 open invoices', '1 invoice past the due date', '22 Dec 2026']) assert.ok(t.includes(want), want);
@@ -870,4 +887,180 @@ test('A26 who can find customers and send receipts: no customer permission means
     await dlg.getByRole('button', { name: 'Done' }).click();
     await d.page.waitForSelector('text=No payments are waiting to be confirmed.');
   } finally { await d.ctx.close(); }
+});
+
+const C1 = '6c000000-0000-4000-8000-000000000001';
+const C2 = '6c000000-0000-4000-8000-000000000002';
+const C3 = '6c000000-0000-4000-8000-000000000003';
+const ROWS = [
+  { id: C1, name: 'Adaeze Okafor Ventures', phone: '+2348031112222', email: null, contact_person: 'Mrs Okafor', open_invoices: 2, owed: '700000', overdue: '400000' },
+  { id: C2, name: 'Bello Trading Co', phone: null, email: null, contact_person: null, open_invoices: 1, owed: '70000', overdue: '0' },
+  { id: C3, name: 'Customer With Nothing Owed', phone: null, email: null, contact_person: null, open_invoices: 0, owed: '0', overdue: '0' },
+];
+const full = (id: string, name: string, over: Record<string, unknown> = {}) => ({ id, name, billing_address: '45 Sample Street, Port Harcourt', contact_person: 'Mrs Okafor', phone: '+2348031112222', email: null, notes: null, ...over });
+const OVERVIEWS: Record<string, unknown> = {
+  [C1]: { customer: full(C1, 'Adaeze Okafor Ventures'), balance: { owed: '700000', overdue: '400000', open_invoices: 2, invoices: [
+    { invoice_id: ID1, number: 'INV-2026-0001', due_date: '2026-12-19', balance: '400000', days_over: 10, overdue: true },
+    { invoice_id: ID2, number: 'INV-2026-0002', due_date: '2027-01-03', balance: '300000', days_over: 0, overdue: false }] } },
+  [C2]: { customer: full(C2, 'Bello Trading Co', { phone: null, contact_person: null }), balance: { owed: '70000', overdue: '0', open_invoices: 1, invoices: [
+    { invoice_id: ID3, number: 'INV-2026-0003', due_date: '2027-01-10', balance: '70000', days_over: 0, overdue: false }] } },
+  [C3]: { customer: full(C3, 'Customer With Nothing Owed', { phone: null, contact_person: null }), balance: { owed: '0', overdue: '0', open_invoices: 0, invoices: [] } },
+  [NEWC]: { customer: full(NEWC, 'Newcomer Stores', { contact_person: null, phone: null }), balance: { owed: '0', overdue: '0', open_invoices: 0, invoices: [] } },
+};
+
+test('A27 Customers (Owner): everyone with what they owe, an owing-only filter, one debounced search, and a customer page with the invoices and a WhatsApp reminder only for what is overdue', async () => {
+  const c = newCloud({ customerRows: ROWS, overviews: OVERVIEWS }); const { ctx, page } = await open(c);
+  const calls = (fn: string) => c.args.filter((x) => x.fn === fn).map((x) => x.a);
+  try {
+    await signIn(page);
+    assert.ok((await menu(page)).includes('Customers'));
+    await page.getByRole('link', { name: 'Customers' }).click();
+    await page.waitForSelector('text=3 customers.');
+    const t = await text(page);
+    assert.ok(t.includes('Owes ₦7,000.00 on 2 invoices') && t.includes('Overdue ₦4,000.00'));
+    assert.ok(t.includes('Owes ₦700.00 on 1 invoice') && t.includes('Owes nothing'));
+    assert.deepEqual(calls('list_customers')[0], { p_query: '', p_owing_only: false, p_limit: 20, p_offset: 0 });
+    await page.getByLabel('Only customers who owe money').check();
+    await page.waitForSelector('text=2 customers who owe money.');
+    assert.equal((await text(page)).includes('Customer With Nothing Owed'), false);
+    assert.equal(calls('list_customers').at(-1)?.p_owing_only, true);
+    await page.getByLabel('Only customers who owe money').uncheck();
+    await page.waitForSelector('text=3 customers.');
+    const before = calls('list_customers').length;
+    await page.getByLabel('Search name or phone number').fill('bel');
+    await page.waitForSelector('text=1 customer.');
+    assert.equal(calls('list_customers').length, before + 1, 'typing makes one call after the pause, not one per letter');
+    assert.equal(calls('list_customers').at(-1)?.p_query, 'bel');
+    await page.getByLabel('Search name or phone number').fill('nobody here');
+    await page.waitForSelector('text=No customer matches. Check the spelling.');
+    await page.getByLabel('Search name or phone number').fill('');
+    await page.getByRole('link', { name: 'View customer Adaeze Okafor Ventures' }).click();
+    await page.getByRole('heading', { name: 'Adaeze Okafor Ventures' }).waitFor();
+    assert.deepEqual(calls('customer_overview').at(-1), { p_id: C1 });
+    const d = await text(page);
+    assert.ok(d.includes('45 Sample Street, Port Harcourt') && d.includes('Mrs Okafor') && d.includes('+2348031112222'));
+    assert.ok(d.includes('₦7,000.00') && d.includes('2 open invoices') && d.includes('INV-2026-0001') && d.includes('₦4,000.00 left') && d.includes('Overdue 10 days') && d.includes('Due 03 Jan 2027'));
+    assert.equal(await page.getByRole('link', { name: /View invoice INV-2026-0001/ }).getAttribute('href'), `#/documents/${ID1}`);
+    await page.getByText('Payment reminder draft').click();
+    const draft = await page.getByLabel(/Read it and change it/).inputValue();
+    assert.ok(draft.startsWith('Hello Mrs Okafor,'));
+    assert.ok(draft.includes('- INV-2026-0001: ₦4,000.00, due 19 Dec 2026') && draft.includes('Total overdue: ₦4,000.00.'));
+    assert.equal(draft.includes('INV-2026-0002'), false, 'an invoice that is not late is not in the reminder');
+    const href = await page.getByRole('link', { name: 'Open WhatsApp with this message' }).getAttribute('href');
+    assert.ok(href !== null && href.startsWith('https://wa.me/2348031112222?text=Hello%20Mrs%20Okafor'));
+    await page.getByLabel(/Read it and change it/).fill('Hello, please pay.');
+    assert.equal(await page.getByRole('link', { name: 'Open WhatsApp with this message' }).getAttribute('href'), 'https://wa.me/2348031112222?text=Hello%2C%20please%20pay.');
+    // A customer who is not late gets no reminder; one with nothing owed says so.
+    await page.evaluate((id) => { window.location.hash = `#/customers/${id}`; }, C2);
+    await page.getByRole('heading', { name: 'Bello Trading Co' }).waitFor();
+    assert.equal(await page.getByText('Payment reminder draft').count(), 0);
+    await page.evaluate((id) => { window.location.hash = `#/customers/${id}`; }, C3);
+    await page.getByText('Nothing is owed. There are no open invoices.').waitFor();
+  } finally { await ctx.close(); }
+});
+
+test('A28 add a customer: mistakes are caught before sending, a likely duplicate is shown first, Add anyway sends blanks as nothing and opens the new customer', async () => {
+  const c = newCloud({ customers: [{ id: C1, name: 'Adaeze Okafor Ventures', billing_address: 'x', contact_person: null, phone: '+2348031112222', email: null }], customerRows: ROWS, overviews: OVERVIEWS });
+  const { ctx, page } = await open(c);
+  const calls = (fn: string) => c.args.filter((x) => x.fn === fn).map((x) => x.a);
+  try {
+    await signIn(page);
+    await page.evaluate(() => { window.location.hash = '#/customers'; });
+    await page.getByRole('button', { name: 'Add a customer' }).click();
+    const dlg = page.getByRole('dialog');
+    await dlg.getByLabel('Name').fill('  Newcomer Stores ');
+    await dlg.getByLabel('Billing address').fill('9 New Road, Aba');
+    await dlg.getByLabel(/^Phone/).fill('12345');
+    await dlg.getByText('This is not a Nigerian phone number.').waitFor();
+    await dlg.getByRole('button', { name: 'Add customer' }).click();
+    await dlg.getByText('The phone number is not valid.').waitFor();
+    assert.equal(calls('create_customer').length, 0, 'a bad phone number never reaches the server');
+    await dlg.getByLabel(/^Phone/).fill('0803 111 2222');
+    await dlg.getByText('Saved as +2348031112222.').waitFor();
+    await dlg.getByLabel('Name').fill('adaeze  okafor ventures');
+    await dlg.getByRole('button', { name: 'Add customer' }).click();
+    await dlg.getByText('This customer may already exist.').waitFor();
+    assert.equal(calls('create_customer').length, 0, 'nothing is saved until the person decides');
+    assert.equal(await dlg.getByRole('link', { name: /Adaeze Okafor Ventures/ }).getAttribute('href'), `#/customers/${C1}`);
+    await dlg.getByLabel('Name').fill('Newcomer Stores');
+    await dlg.getByLabel(/^Phone/).fill('');
+    await dlg.getByRole('button', { name: 'Add customer' }).click();
+    await page.getByRole('heading', { name: 'Newcomer Stores' }).waitFor();
+    assert.deepEqual(calls('create_customer'), [{ p_name: 'Newcomer Stores', p_billing_address: '9 New Road, Aba', p_contact_person: null, p_phone: null, p_email: null, p_notes: null }]);
+    assert.ok((await page.evaluate(() => window.location.hash)).endsWith(NEWC));
+    // The Add anyway path: the same name again is sent only after the person asks for it.
+    await page.evaluate(() => { window.location.hash = '#/customers'; });
+    await page.getByRole('button', { name: 'Add a customer' }).click();
+    const d2 = page.getByRole('dialog');
+    await d2.getByLabel('Name').fill('Adaeze Okafor Ventures');
+    await d2.getByLabel('Billing address').fill('Another address');
+    await d2.getByRole('button', { name: 'Add customer' }).click();
+    await d2.getByRole('button', { name: 'Add anyway' }).click();
+    await page.getByRole('heading', { name: 'Newcomer Stores' }).waitFor();
+    assert.equal(calls('create_customer').length, 2);
+  } finally { await ctx.close(); }
+  const f = newCloud({ createFail: 'PHONE_INVALID' }); const g = await open(f);
+  try {
+    await signIn(g.page);
+    await g.page.evaluate(() => { window.location.hash = '#/customers'; });
+    await g.page.getByRole('button', { name: 'Add a customer' }).click();
+    const dlg = g.page.getByRole('dialog');
+    await dlg.getByLabel('Name').fill('Odd Name Ltd'); await dlg.getByLabel('Billing address').fill('Somewhere');
+    await dlg.getByRole('button', { name: 'Add customer' }).click();
+    await dlg.getByText('The phone number is not valid. Use a form like 0803 123 4567').waitFor();
+    assert.equal(await dlg.getByRole('button', { name: 'Add customer' }).isEnabled(), true, 'the form can be fixed and sent again');
+  } finally { await g.ctx.close(); }
+});
+
+test('A29 who sees what: a customer manager without reports sees no money and must type to search; no permission means no page; read-only means no change buttons; edit saves what was typed', async () => {
+  const staff = newCloud({ owner: false, caps: ['customers.manage'], customers: [{ id: C2, name: 'Bello Trading Co', billing_address: 'x', contact_person: null, phone: null, email: null }], overviews: { [C2]: { customer: full(C2, 'Bello Trading Co', { phone: null }), balance: null } } });
+  const a = await open(staff);
+  try {
+    await signIn(a.page);
+    assert.ok((await menu(a.page)).includes('Customers'));
+    await a.page.getByRole('link', { name: 'Customers' }).click();
+    await a.page.getByText('Type at least 2 letters of the name or phone number to find a customer.').waitFor();
+    assert.equal(staff.args.some((x) => x.fn === 'list_customers'), false, 'no list call for a role that may not list');
+    await a.page.getByLabel('Search name or phone number').fill('bel');
+    await a.page.getByRole('link', { name: 'View customer Bello Trading Co' }).click();
+    await a.page.getByRole('heading', { name: 'Bello Trading Co' }).waitFor();
+    assert.ok((await text(a.page)).includes('Balances are shown only to the Owner and to people who may see reports.'));
+    assert.equal((await text(a.page)).includes('₦'), false, 'no money anywhere');
+    await a.page.getByRole('button', { name: 'Change details' }).click();
+    const dlg = a.page.getByRole('dialog');
+    assert.equal(await dlg.getByLabel('Name').inputValue(), 'Bello Trading Co');
+    await dlg.getByLabel('Contact person (optional)').fill('Mr Bello');
+    await dlg.getByRole('button', { name: 'Save changes' }).click();
+    await a.page.getByText('Customer details saved.').waitFor();
+    const sent = staff.args.filter((x) => x.fn === 'update_customer').map((x) => x.a);
+    assert.deepEqual(sent, [{ p_id: C2, p_name: 'Bello Trading Co', p_billing_address: '45 Sample Street, Port Harcourt', p_contact_person: 'Mr Bello', p_phone: null, p_email: null, p_notes: null }]);
+  } finally { await a.ctx.close(); }
+  const none = newCloud({ owner: false, caps: ['draft.create_own'] }); const b = await open(none);
+  try {
+    await signIn(b.page);
+    assert.equal((await menu(b.page)).includes('Customers'), false);
+    await b.page.evaluate(() => { window.location.hash = '#/customers'; });
+    await b.page.getByText('You do not have access to this page.').waitFor();
+    assert.equal(none.args.some((x) => x.fn === 'list_customers' || x.fn === 'search_customers' || x.fn === 'customer_overview'), false);
+    await b.page.evaluate(() => { window.location.hash = '#/customers/not-an-id'; });
+    await b.page.getByText('That page does not exist.').waitFor();
+  } finally { await b.ctx.close(); }
+  const ro = newCloud({ mode: 'read_only', customerRows: ROWS, overviews: OVERVIEWS }); const r = await open(ro);
+  try {
+    await signIn(r.page);
+    await r.page.evaluate(() => { window.location.hash = '#/customers'; });
+    await r.page.waitForSelector('text=3 customers.');
+    assert.equal(await r.page.getByRole('button', { name: 'Add a customer' }).count(), 0);
+    await r.page.evaluate((id) => { window.location.hash = `#/customers/${id}`; }, C1);
+    await r.page.getByRole('heading', { name: 'Adaeze Okafor Ventures' }).waitFor();
+    assert.equal(await r.page.getByRole('button', { name: 'Change details' }).count(), 0);
+    assert.equal(await r.page.getByRole('button', { name: 'Record a payment' }).count(), 0);
+    assert.ok((await text(r.page)).includes('₦7,000.00'), 'reading still works in read-only mode');
+  } finally { await r.ctx.close(); }
+  const missing = newCloud(); const m = await open(missing);
+  try {
+    await signIn(m.page);
+    await m.page.evaluate((id) => { window.location.hash = `#/customers/${id}`; }, C3);
+    await m.page.getByText('Could not load this (CUSTOMER_NOT_FOUND).').waitFor();
+  } finally { await m.ctx.close(); }
 });
