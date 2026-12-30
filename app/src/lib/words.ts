@@ -82,3 +82,16 @@ export const actionError = (kind: string, code: string | null): string => {
   if (kind === 'denied') return ACTION_ERRORS.CAPABILITY_DENIED!;
   return code === null ? 'That did not work. Try again.' : `The server refused this (${code}).`;
 };
+
+// Customer forms: the server's own codes, worded for the customer record. (ADDRESS_REQUIRED above means the business address in Settings.)
+export const CUSTOMER_ERRORS: Record<string, string> = {
+  NAME_REQUIRED: 'Write the customer\u2019s name.',
+  ADDRESS_REQUIRED: 'Write the billing address. It is printed on every invoice.',
+  PHONE_INVALID: 'The phone number is not valid. Use a form like 0803 123 4567 or +234 803 123 4567.',
+  EMAIL_INVALID: 'The email address does not look right.',
+  QUERY_TOO_LONG: 'The search is too long.',
+  LIMIT_INVALID: 'That page size is not allowed.',
+  OFFSET_INVALID: 'That page does not exist.',
+};
+export const customerError = (kind: string, code: string | null): string =>
+  (kind === 'error' || kind === 'invalid') && code !== null && CUSTOMER_ERRORS[code] !== undefined ? CUSTOMER_ERRORS[code]! : actionError(kind, code);
