@@ -273,3 +273,43 @@ export function parseCustomerHits(v: unknown): CustomerHit[] | null {
   }
   return out;
 }
+
+// --- Customers (migration 0036) ------------------------------------------------------------------------------------------------------------------------
+export interface CustomerRow { id: string; name: string; phone: string | null; email: string | null; contactPerson: string | null; openInvoices: number; owed: string; overdue: string; }
+export interface CustomerFull { id: string; name: string; billingAddress: string; contactPerson: string | null; phone: string | null; email: string | null; notes: string | null; }
+export interface OwedInvoice { invoiceId: string; number: string | null; dueDate: string | null; balance: string; daysOver: number; overdue: boolean; }
+/** What a customer owes. Null (not zero) for a person who is not allowed to see money: "not shown" must never read as "owes nothing". */
+export interface CustomerBalance { owed: string; overdue: string; openInvoices: number; invoices: OwedInvoice[]; }
+export interface CustomerOverview { customer: CustomerFull; balance: CustomerBalance | null; }
+
+const nonNegKobo = (v: unknown): string | null => { const k = kobo(v); return k === null || k.startsWith('-') ? null : k; };
+
+export const parseCustomerPage = (v: unknown): Page<CustomerRow> | null => page(v, (r) => {
+  const id = str(r.id); const name = str(r.name); const phone = optStr(r.phone); const email = optStr(r.email); const contact = optStr(r.contact_person);
+  const n = count(r.open_invoices); const owed = nonNegKobo(r.owed); const overdue = nonNegKobo(r.overdue);
+  if (id === null || name === null || phone === undefined || email === undefined || contact === undefined || n === null || owed === null || overdue === null) return null;
+  return { id, name, phone, email, contactPerson: contact, openInvoices: n, owed, overdue };
+});
+
+export function parseCustomerOverview(v: unknown): CustomerOverview | null {
+  const o = rec(v); const c = o ? rec(o.customer) : null; if (!o || !c) return null;
+  const id = str(c.id); const name = str(c.name); const address = str(c.billing_address);
+  const contact = optStr(c.contact_person); const phone = optStr(c.phone); const email = optStr(c.email); const notes = optStr(c.notes);
+  if (id === null || name === null || address === null || contact === undefined || phone === undefined || email === undefined || notes === undefined) return null;
+  const customer: CustomerFull = { id, name, billingAddress: address, contactPerson: contact, phone, email, notes };
+  if (o.balance === null) return { customer, balance: null };
+  const b = rec(o.balance); if (!b || !Array.isArray(b.invoices)) return null;
+  const owed = nonNegKobo(b.owed); const overdue = nonNegKobo(b.overdue); const n = count(b.open_invoices);
+  if (owed === null || overdue === null || n === null) return null;
+  const invoices: OwedInvoice[] = [];
+  for (const it of b.invoices) {
+    const r = rec(it); if (!r) return null;
+    const invoiceId = str(r.invoice_id); const number = optStr(r.number); const due = optStr(r.due_date); const balance = nonNegKobo(r.balance); const days = count(r.days_over);
+    if (invoiceId === null || number === undefined || due === undefined || balance === null || days === null || typeof r.overdue !== 'boolean') return null;
+    invoices.push({ invoiceId, number, dueDate: due, balance, daysOver: days, overdue: r.overdue });
+  }
+  return { customer, balance: { owed, overdue, openInvoices: n, invoices } };
+}
+
+/** The id answer of create_customer: a server id, nothing else. */
+export const parseCustomerId = (v: unknown): string | null => parsePaymentId(v);
