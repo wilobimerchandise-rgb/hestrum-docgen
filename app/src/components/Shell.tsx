@@ -25,7 +25,7 @@ export function Shell({ route, children }: { route: RouteName; children: ReactNo
   useEffect(() => { mainRef.current?.querySelector('h1')?.focus(); }, [route]);
   if (session === null) return null;
   const nav = visibleNav(session);
-  const current: RouteName = route === 'document' ? 'documents' : route;
+  const current: RouteName = route === 'document' ? 'documents' : route === 'customer' ? 'customers' : route;
   return (
     <>
       <a className="skip" href="#main">Skip to content</a>
