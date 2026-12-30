@@ -1,8 +1,8 @@
 // The app's address is the part after #, so it works from any plain file host with no server rules.
 // A document is opened at #/documents/<id> and a customer at #/customers/<id>. The id must look exactly like the ids the server makes, or the address is "not found".
-export type RouteName = 'home' | 'documents' | 'document' | 'approvals' | 'customers' | 'customer' | 'payments' | 'waybills' | 'attention' | 'alerts' | 'settings' | 'notfound';
+export type RouteName = 'home' | 'documents' | 'document' | 'approvals' | 'customers' | 'customer' | 'customers-import' | 'payments' | 'waybills' | 'attention' | 'alerts' | 'settings' | 'notfound';
 /** The routes that have a fixed address and a menu entry. */
-export type MenuRoute = Exclude<RouteName, 'notfound' | 'document' | 'customer'>;
+export type MenuRoute = Exclude<RouteName, 'notfound' | 'document' | 'customer' | 'customers-import'>;
 
 const KNOWN: ReadonlySet<string> = new Set(['documents', 'approvals', 'customers', 'payments', 'waybills', 'attention', 'alerts', 'settings']);
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -13,6 +13,7 @@ export function parseRoute(hash: string): RouteName {
   if (path === '') return 'home';
   const doc = /^documents\/([^/]*)$/.exec(path);
   if (doc) return UUID.test(doc[1] ?? '') ? 'document' : 'notfound';
+  if (path === 'customers/import') return 'customers-import';
   const cust = /^customers\/([^/]*)$/.exec(path);
   if (cust) return UUID.test(cust[1] ?? '') ? 'customer' : 'notfound';
   return KNOWN.has(path) ? (path as RouteName) : 'notfound';
@@ -43,3 +44,6 @@ export function documentHref(id: string): string {
 export function customerHref(id: string): string {
   return UUID.test(id) ? `#/customers/${id}` : '#/customers';
 }
+
+/** The customer import screen (Owner only). */
+export const IMPORT_HREF = '#/customers/import';
