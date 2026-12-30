@@ -39,16 +39,17 @@ after(async () => { await browser.close(); server.closeAllConnections(); await n
 interface Cloud {
   owner: boolean; caps: string[]; mode: 'full' | 'read_only' | 'blocked'; bannerShow: boolean; graceEnds: string | null; sessionStatus: number;
   docs: Array<Record<string, unknown>>; waybills: Array<Record<string, unknown>>; attention: Array<Record<string, unknown>>; alerts: Array<Record<string, unknown>>;
-  details: Record<string, unknown>; detailFails: number; actionFail: string | null; confirmFail: string | null; customers: Array<Record<string, unknown>>; pending: Array<Record<string, unknown>>; customerRows: Array<Record<string, unknown>>; overviews: Record<string, unknown>; createFail: string | null; openInvoices: Array<Record<string, unknown>>; links: Array<Record<string, unknown>>; pdfStatus: number; listFails: number; listStatus: number; offline: boolean; log: string[]; args: Array<{ fn: string; a: Record<string, unknown> }>;
+  details: Record<string, unknown>; detailFails: number; actionFail: string | null; confirmFail: string | null; customers: Array<Record<string, unknown>>; pending: Array<Record<string, unknown>>; customerRows: Array<Record<string, unknown>>; overviews: Record<string, unknown>; createFail: string | null; batches: Array<Record<string, unknown>>; commitFail: string | null; reverseFail: string | null; openInvoices: Array<Record<string, unknown>>; links: Array<Record<string, unknown>>; pdfStatus: number; listFails: number; listStatus: number; offline: boolean; log: string[]; args: Array<{ fn: string; a: Record<string, unknown> }>;
 }
 const doc = (i: number, over: Record<string, unknown> = {}) => ({ id: `d${i}`, doc_type: 'invoice', number: `INV-2026-${String(i).padStart(4, '0')}`, status: 'issued', customer: { id: 'c', name: `Customer ${i}` },
   issue_date: '2026-12-01', due_date: '2026-12-15', total: String(150000 * i), balance: String(50000 * i), payment_state: 'partially_paid', overdue: false, po_reference: null, created_by_name: 'Ada', ...over });
 const newCloud = (over: Partial<Cloud> = {}): Cloud => ({ owner: true, caps: ['reports.view'], mode: 'full', bannerShow: false, graceEnds: null, sessionStatus: 200,
-  docs: [doc(1), doc(2, { overdue: true })], waybills: [], attention: [], alerts: [], details: {}, detailFails: 0, actionFail: null, confirmFail: null, customers: [], pending: [], customerRows: [], overviews: {}, createFail: null, openInvoices: [], links: [], pdfStatus: 200, listFails: 0, listStatus: 400, offline: false, log: [], args: [], ...over });
+  docs: [doc(1), doc(2, { overdue: true })], waybills: [], attention: [], alerts: [], details: {}, detailFails: 0, actionFail: null, confirmFail: null, customers: [], pending: [], customerRows: [], overviews: {}, createFail: null, batches: [], commitFail: null, reverseFail: null, openInvoices: [], links: [], pdfStatus: 200, listFails: 0, listStatus: 400, offline: false, log: [], args: [], ...over });
 
 const json = (route: Route, body: unknown, status = 200) => route.fulfill({ status, headers: { ...CORS, 'content-type': 'application/json' }, body: JSON.stringify(body) });
 const tokenAnswer = () => ({ access_token: TOKEN, refresh_token: 'refresh-1', expires_in: 3600, user: { factors: [{ id: FACTOR, factor_type: 'totp', status: 'verified' }] } });
 
+const BATCH1 = '6b000000-0000-4000-8000-000000000001';
 const NEWC = '6c000000-0000-4000-8000-0000000000ff';
 async function open(c: Cloud, width = 375): Promise<{ ctx: BrowserContext; page: Page }> {
   const ctx = await browser.newContext({ viewport: { width, height: 800 } });
@@ -132,6 +133,29 @@ async function open(c: Cloud, width = 375): Promise<{ ctx: BrowserContext; page:
       await json(route, NEWC); return;
     }
     if (fn === 'update_customer') { await route.fulfill({ status: 204, headers: CORS }); return; }
+    if (fn === 'preview_customer_import') {
+      const rows = a.p_rows as Array<Record<string, string | null>>; const firstOf = new Map<string, number>(); const out: Array<Record<string, unknown>> = [];
+      const n = { ok: 0, duplicate_existing: 0, duplicate_in_file: 0, invalid: 0 };
+      rows.forEach((r, i) => {
+        let verdict = 'ok'; let codes: string[] = []; const phone = r.phone === '' ? null : r.phone;
+        if (!r.name) { verdict = 'invalid'; codes = ['NAME_REQUIRED']; }
+        else if (phone === '08000000000') verdict = 'duplicate_existing';
+        else if (phone !== null && firstOf.has(phone!)) { verdict = 'duplicate_in_file'; codes = [`SAME_AS_ROW_${firstOf.get(phone!)}`]; }
+        else if (phone !== null) firstOf.set(phone!, i + 1);
+        n[verdict as keyof typeof n] += 1;
+        out.push({ row: i + 1, verdict, codes, warnings: phone === null ? ['NO_PHONE'] : [], normalized: null });
+      });
+      await json(route, { rows: out, total: rows.length, ...n, hash: 'a'.repeat(64) }); return;
+    }
+    if (fn === 'commit_customer_import') {
+      if (c.commitFail !== null) { await json(route, { code: c.commitFail === 'MFA_REQUIRED' ? '42501' : 'P0001', message: c.commitFail }, c.commitFail === 'MFA_REQUIRED' ? 403 : 400); return; }
+      await json(route, { batch_id: BATCH1, imported: 2, skipped: 3 }); return;
+    }
+    if (fn === 'list_import_batches') { await json(route, c.batches); return; }
+    if (fn === 'reverse_customer_import') {
+      if (c.reverseFail !== null) { await json(route, { code: 'P0001', message: `${c.reverseFail} 1 customers already used` }, 400); return; }
+      await json(route, { batch_id: a.p_batch_id, deleted: 2 }); return;
+    }
     await json(route, { message: 'unknown' }, 404);
   });
   const page = await ctx.newPage();
@@ -1063,4 +1087,120 @@ test('A29 who sees what: a customer manager without reports sees no money and mu
     await m.page.evaluate((id) => { window.location.hash = `#/customers/${id}`; }, C3);
     await m.page.getByText('Could not load this (CUSTOMER_NOT_FOUND).').waitFor();
   } finally { await m.ctx.close(); }
+});
+
+const CSV = ['name,billing_address,phone,email,Region', 'Ada Stores,1 Market Rd,08031112222,,Rivers', ',2 Road,0803,,Lagos', "=cmd|' /C calc'!A0,3 Lane,08000000000,,Abia", 'Bello Co,4 Street,08031112222,,Imo', 'Chi Ltd,5 Avenue,,,Enugu'].join('\n');
+const pick = (page: Page, text: string, name = 'customers.csv') => page.locator('#imp-file').setInputFiles({ name, mimeType: 'text/csv', buffer: Buffer.from(text) });
+
+test('A30 import (Owner): the preview says exactly what will happen, the report of problem rows downloads safely, and Import sends the previewed rows with their hash and the file name', async () => {
+  const c = newCloud(); const { ctx, page } = await open(c);
+  const calls = (fn: string) => c.args.filter((x) => x.fn === fn).map((x) => x.a);
+  try {
+    await signIn(page);
+    await page.evaluate(() => { window.location.hash = '#/customers'; });
+    await page.getByRole('link', { name: 'Import from a file' }).click();
+    await page.getByRole('heading', { name: 'Import customers' }).waitFor();
+    await pick(page, CSV);
+    await page.getByRole('heading', { name: 'What will happen' }).waitFor();
+    const t = await text(page);
+    assert.ok(t.includes('customers.csv: 5 rows.') && t.includes('These columns are not used and were ignored: Region.'));
+    assert.deepEqual(calls('preview_customer_import')[0], { p_rows: [
+      { name: 'Ada Stores', billing_address: '1 Market Rd', contact_person: null, phone: '08031112222', email: '', notes: null },
+      { name: '', billing_address: '2 Road', contact_person: null, phone: '0803', email: '', notes: null },
+      { name: "=cmd|' /C calc'!A0", billing_address: '3 Lane', contact_person: null, phone: '08000000000', email: '', notes: null },
+      { name: 'Bello Co', billing_address: '4 Street', contact_person: null, phone: '08031112222', email: '', notes: null },
+      { name: 'Chi Ltd', billing_address: '5 Avenue', contact_person: null, phone: '', email: '', notes: null }] });
+    const tiles = await page.locator('dl.tiles div').allInnerTexts();
+    assert.deepEqual(tiles.map((x) => x.replace(/\s+/g, ' ').trim()), ['Will be added 2', 'Already customers 1', 'Repeated in the file 1', 'Have a problem 1']);
+    assert.ok(t.includes('1 row has no phone number, so it cannot be checked for duplicates. It is still imported.'));
+    assert.ok(t.includes('Line 3') && t.includes('The name is missing.') && t.includes('The same phone number as line 2 of your file.') && t.includes('A customer with this phone number is already saved.'));
+    const dl = page.waitForEvent('download');
+    await page.getByRole('link', { name: 'Download the report of these 3 rows' }).click();
+    const file = await (await dl).path();
+    const report = (await import('node:fs')).readFileSync(file, 'utf8');
+    assert.equal(report, '\uFEFF' + [
+      '"Line in your file","Name","Phone","Result","Reason"',
+      '"3","","0803","Has a problem","The name is missing."',
+      `"4","'=cmd|' /C calc'!A0","08000000000","Already a customer with this phone number","A customer with this phone number is already saved."`,
+      '"5","Bello Co","08031112222","Repeated in this file","The same phone number as line 2 of your file."', ''].join('\r\n'), 'a name that starts with = is neutralised in the report');
+    await page.getByRole('button', { name: 'Import 2 customers' }).click();
+    await page.getByText('Done. 2 customers were added and 3 rows were skipped.').waitFor();
+    assert.deepEqual(calls('commit_customer_import')[0], { p_rows: calls('preview_customer_import')[0]!.p_rows, p_expected_hash: 'a'.repeat(64), p_source_name: 'customers.csv' });
+    assert.equal(calls('commit_customer_import').length, 1);
+    assert.equal(await page.getByRole('heading', { name: 'What will happen' }).count(), 0, 'the preview is cleared so the same import cannot be sent twice');
+  } finally { await ctx.close(); }
+});
+
+test('A31 import mistakes: a bad file is refused in words before the server is asked; a changed list, a stale sign-in and a duplicate-only file say what to do; only the Owner, and only with full access', async () => {
+  const c = newCloud(); const { ctx, page } = await open(c);
+  const calls = (fn: string) => c.args.filter((x) => x.fn === fn).length;
+  try {
+    await signIn(page);
+    await page.evaluate(() => { window.location.hash = '#/customers/import'; });
+    await pick(page, 'name,phone\nAda,0803');
+    await page.getByText('The first row must name these columns: billing address.').waitFor();
+    await pick(page, 'name,billing_address\nAda,"1 Road');
+    await page.getByText('A quotation mark that opens on line 2 is never closed.').waitFor();
+    await pick(page, 'name,billing_address\nAda,1 Road,extra');
+    await page.getByText('Line 2 has more values than the first row has columns.').waitFor();
+    await pick(page, '');
+    await page.getByText('The file is empty.').waitFor();
+    assert.equal(calls('preview_customer_import'), 0, 'a bad file never reaches the server');
+    c.commitFail = 'IMPORT_CHANGED';
+    await pick(page, CSV);
+    await page.getByRole('button', { name: 'Import 2 customers' }).click();
+    await page.getByText('The customers changed since the preview was made').waitFor();
+    assert.equal(await page.getByRole('heading', { name: 'What will happen' }).count(), 0, 'a stale preview is dropped');
+    c.commitFail = 'MFA_REQUIRED';
+    await pick(page, CSV);
+    await page.getByRole('button', { name: 'Import 2 customers' }).click();
+    await page.getByText('This needs a fresh sign-in with your code.').waitFor();
+    await pick(page, 'name,billing_address,phone\nAda,1 Road,08000000000');
+    assert.equal(await page.getByRole('button', { name: 'Nothing to import' }).isDisabled(), true);
+  } finally { await ctx.close(); }
+  const staff = newCloud({ owner: false, caps: ['customers.manage'] }); const s = await open(staff);
+  try {
+    await signIn(s.page);
+    await s.page.evaluate(() => { window.location.hash = '#/customers/import'; });
+    await s.page.getByText('Only the Owner can import customers.').waitFor();
+    assert.equal(await s.page.locator('#imp-file').count(), 0);
+    await s.page.evaluate(() => { window.location.hash = '#/customers'; });
+    assert.equal(await s.page.getByRole('link', { name: 'Import from a file' }).count(), 0);
+  } finally { await s.ctx.close(); }
+  const ro = newCloud({ mode: 'read_only' }); const r = await open(ro);
+  try {
+    await signIn(r.page);
+    await r.page.evaluate(() => { window.location.hash = '#/customers/import'; });
+    await r.page.getByText('Importing needs full access.').waitFor();
+    assert.equal(await r.page.locator('#imp-file').count(), 0);
+  } finally { await r.ctx.close(); }
+});
+
+test('A32 earlier imports: listed with their result; undo asks for a reason, sends it, and says plainly when customers are already in use', async () => {
+  const c = newCloud({ batches: [
+    { id: BATCH1, source_name: 'customers.csv', created_at: '2026-12-20T09:30:00Z', row_count: 5, imported_count: 2, skipped: [{ row: '2' }, { row: '3' }, { row: '4' }], status: 'committed', reversed_at: null, reverse_reason: null },
+    { id: '6b000000-0000-4000-8000-000000000002', source_name: null, created_at: '2026-12-10T09:30:00Z', row_count: 4, imported_count: 4, skipped: [], status: 'reversed', reversed_at: '2026-12-11T10:00:00Z', reverse_reason: 'Wrong file' }] });
+  const { ctx, page } = await open(c);
+  try {
+    await signIn(page);
+    await page.evaluate(() => { window.location.hash = '#/customers/import'; });
+    await page.getByText('customers.csv').waitFor();
+    const t = await text(page);
+    assert.ok(t.includes('2 customers added of 5 rows, 3 skipped') && t.includes('Undone') && t.includes('Wrong file') && t.includes('A file'));
+    assert.equal(await page.getByRole('button', { name: 'Undo this import' }).count(), 1, 'only a committed import can be undone');
+    c.reverseFail = 'REVERSAL_BLOCKED';
+    await page.getByRole('button', { name: 'Undo this import' }).click();
+    const dlg = page.getByRole('dialog');
+    await dlg.getByLabel(/Reason/).fill('ab');
+    await dlg.getByRole('button', { name: 'Undo this import' }).click();
+    assert.equal(await dlg.getByLabel(/Reason/).evaluate((el) => (el as HTMLTextAreaElement).validity.tooShort), true, 'the browser itself refuses a reason that is too short');
+    assert.equal(c.args.some((x) => x.fn === 'reverse_customer_import'), false);
+    await dlg.getByLabel(/Reason/).fill('Wrong customers in the file');
+    await dlg.getByRole('button', { name: 'Undo this import' }).click();
+    await dlg.getByText('Some of these customers already have an invoice or a payment, so this import cannot be undone.').waitFor();
+    c.reverseFail = null;
+    await dlg.getByRole('button', { name: 'Undo this import' }).click();
+    await page.getByText('The import was undone. 2 customers were removed.').waitFor();
+    assert.deepEqual(c.args.filter((x) => x.fn === 'reverse_customer_import').at(-1)?.a, { p_batch_id: BATCH1, p_reason: 'Wrong customers in the file' });
+  } finally { await ctx.close(); }
 });
