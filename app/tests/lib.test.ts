@@ -3,13 +3,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { naira, shortDate, shortDateTime, qty, daysBetween, lagosDay, plural } from '../src/lib/fmt.ts';
-import { parseRoute, hrefFor, documentHref, documentIdFromHash } from '../src/lib/route.ts';
+import { parseRoute, hrefFor, documentHref, documentIdFromHash, customerHref, customerIdFromHash } from '../src/lib/route.ts';
 import { NAV, allowed, can, canWrite, documentActions, visibleNav } from '../src/lib/caps.ts';
-import { parseSession, parseBanner, parseDashboard, parseDocPage, parseWaybillPage, parseAttention, parseAlerts, parseDocDetail, parseShareCreated, parseShareLinks, parseCustomerHits, parsePendingPayments, parseOpenInvoices, parsePaymentId, parseConfirmed } from '../src/lib/model.ts';
+import { parseSession, parseBanner, parseDashboard, parseDocPage, parseWaybillPage, parseAttention, parseAlerts, parseDocDetail, parseShareCreated, parseShareLinks, parseCustomerHits, parseCustomerOverview, parseCustomerPage, parseCustomerId, parsePendingPayments, parseOpenInvoices, parsePaymentId, parseConfirmed } from '../src/lib/model.ts';
 import type { Session } from '../src/lib/model.ts';
 import { classify, createRpc } from '../src/lib/rpc.ts';
-import { actionError, describeAttention, humanise, label, STATUS } from '../src/lib/words.ts';
+import { customerError, actionError, describeAttention, humanise, label, STATUS } from '../src/lib/words.ts';
 import { ALLOCATION_WORDS, checkAllocation, koboToInput, leftToPlace, nairaToKobo, spread } from '../src/lib/payments.ts';
+import { EMPTY_FIELDS, fieldsProblem, fieldsToArgs, ngPhone, reminderText, sameCustomer, telHref, whatsappTo } from '../src/lib/customers.ts';
 import { expiryFromDays, requestPdfLink, shareUrl, whatsappShare } from '../src/lib/share.ts';
 import { readConfig } from '../src/config.ts';
 
@@ -53,7 +54,7 @@ test('F4 routes: known pages, the home page, and anything else is not found', ()
 
 test('F5 who sees what: the menu follows the role, hidden means not drawn, and writing needs full access', () => {
   const owner = session({ isOwner: true, roleName: 'Owner' });
-  assert.deepEqual(visibleNav(owner).map((n) => n.route), ['home', 'documents', 'approvals', 'payments', 'waybills', 'attention', 'alerts', 'settings']);
+  assert.deepEqual(visibleNav(owner).map((n) => n.route), ['home', 'documents', 'approvals', 'customers', 'payments', 'waybills', 'attention', 'alerts', 'settings']);
   assert.deepEqual(visibleNav(session()).map((n) => n.route), ['home', 'documents', 'waybills', 'attention']);
   assert.deepEqual(visibleNav(session({ caps: ['settings.manage'] })).map((n) => n.route), ['home', 'documents', 'waybills', 'attention', 'settings'], 'a capability, not the title, opens Settings');
   assert.deepEqual(visibleNav(session({ caps: ['documents.approve_issue'] })).map((n) => n.route), ['home', 'documents', 'approvals', 'waybills', 'attention'], 'a person who may approve sees Approvals without being the Owner');
@@ -392,4 +393,92 @@ test('K12 customer search rows keep only the name and phone, and bad rows are re
   assert.deepEqual(parseCustomerHits([{ ...row, phone: null }]), [{ id: 'c1', name: 'Adaeze', phone: null }]);
   assert.deepEqual(parseCustomerHits([]), []);
   for (const bad of [null, {}, [{ ...row, id: 5 }], [{ ...row, name: null }], [{ ...row, phone: 803 }], ['x']]) assert.equal(parseCustomerHits(bad), null);
+});
+
+const CID = '6c000000-0000-4000-8000-000000000001';
+
+test('K13 phone numbers: three Nigerian forms become +234, anything else is refused, never guessed', () => {
+  for (const good of ['0803 111 2222', '08031112222', '0803-111-2222', '(0803) 111.2222', '2348031112222', '+234 803 111 2222', ' +2348031112222 ']) assert.equal(ngPhone(good), '+2348031112222', good);
+  for (const bad of ['', '12345', '0803111222', '080311122223', '+2358031112222', '+44 7700 900123', 'abc', '0803 111 222a']) assert.equal(ngPhone(bad), null, bad);
+  assert.equal(telHref('+2348031112222'), 'tel:+2348031112222');
+  for (const bad of [null, '08031112222', 'tel:1', '+2348031112222;rm']) assert.equal(telHref(bad), null);
+  assert.equal(whatsappTo('+2348031112222', 'Hi & bye'), 'https://wa.me/2348031112222?text=Hi%20%26%20bye');
+  for (const bad of [null, '08031112222', '+23480311122']) assert.equal(whatsappTo(bad, 'x'), null);
+});
+
+test('K14 the customer form: the first mistake is named in words; blank optional fields go to the server as nothing', () => {
+  const ok = { ...EMPTY_FIELDS, name: ' Adaeze Okafor ', address: ' 45 Sample Street ' };
+  assert.equal(fieldsProblem(ok), null);
+  assert.equal(fieldsProblem({ ...ok, name: '   ' }), 'Write the customer\u2019s name.');
+  assert.equal(fieldsProblem({ ...ok, address: '' }), 'Write the billing address. It is printed on every invoice.');
+  assert.equal(fieldsProblem({ ...ok, name: 'x'.repeat(201) }), 'The name is too long.');
+  assert.ok(fieldsProblem({ ...ok, phone: '123' })?.startsWith('The phone number is not valid.'));
+  assert.equal(fieldsProblem({ ...ok, phone: '0803 111 2222' }), null);
+  assert.equal(fieldsProblem({ ...ok, email: 'no-at-sign' }), 'The email address does not look right.');
+  assert.equal(fieldsProblem({ ...ok, email: 'ada@example.ng' }), null);
+  assert.deepEqual(fieldsToArgs(ok), { p_name: 'Adaeze Okafor', p_billing_address: '45 Sample Street', p_contact_person: null, p_phone: null, p_email: null, p_notes: null });
+  assert.deepEqual(fieldsToArgs({ ...ok, contact: ' Mrs O ', phone: '08031112222', email: ' a@b.ng ', notes: ' n ' }), { p_name: 'Adaeze Okafor', p_billing_address: '45 Sample Street', p_contact_person: 'Mrs O', p_phone: '08031112222', p_email: 'a@b.ng', p_notes: 'n' });
+});
+
+test('K15 the same customer twice: same name in any case and spacing, or the same phone number written differently; different people are not matched', () => {
+  const a = { name: 'Adaeze Okafor Ventures', phone: '+2348031112222' };
+  assert.equal(sameCustomer(a, { name: '  adaeze   OKAFOR ventures', phone: null }), true);
+  assert.equal(sameCustomer({ name: 'Other Name', phone: '0803 111 2222' }, a), true);
+  assert.equal(sameCustomer({ name: 'Other Name', phone: null }, { name: 'Another', phone: null }), false);
+  assert.equal(sameCustomer({ name: 'Adaeze Okafor', phone: null }, a), false, 'a part of a name is not the same name');
+  assert.equal(sameCustomer({ name: 'A', phone: 'junk' }, { name: 'B', phone: 'junk' }), false, 'two unreadable phones are not the same phone');
+});
+
+test('K16 the reminder: only what is overdue, the server total, a few lines at most, and nothing at all when nobody is late', () => {
+  const inv = (n: string, balance: string, overdue: boolean, due = '2026-12-19') => ({ invoiceId: `i${n}`, number: `INV-${n}`, dueDate: due, balance, daysOver: overdue ? 10 : 0, overdue });
+  const one = reminderText({ name: 'Adaeze Okafor Ventures', contact: null, overdueTotal: '400000', invoices: [inv('1', '400000', true), inv('2', '300000', false, '2027-01-03')] });
+  assert.equal(one, [
+    'Hello Adaeze Okafor Ventures,', '', 'This is a friendly reminder that this invoice is overdue:', '- INV-1: ₦4,000.00, due 19 Dec 2026', '',
+    'Total overdue: ₦4,000.00.',
+    'Please let us know when we can expect payment. If you have already paid, please send us the transfer details so we can match it. Thank you.',
+  ].join('\n'));
+  const many = reminderText({ name: 'N', contact: ' Mr B ', overdueTotal: '1200000', invoices: Array.from({ length: 12 }, (_, i) => inv(String(i + 1), '100000', true)) }) ?? '';
+  assert.ok(many.startsWith('Hello Mr B,') && many.includes('these invoices are overdue') && many.includes('- and 2 more') && many.includes('Total overdue: ₦12,000.00.'));
+  assert.equal(many.split('\n').filter((l) => l.startsWith('- INV-')).length, 10);
+  assert.equal(reminderText({ name: 'N', contact: null, overdueTotal: '0', invoices: [inv('1', '100', false)] }), null);
+  assert.equal(reminderText({ name: 'N', contact: null, overdueTotal: '300000', invoices: [inv('1', '300000', false)] }), null, 'not late, not nagged');
+  assert.equal(reminderText({ name: 'N', contact: null, overdueTotal: 'abc', invoices: [inv('1', '100', true)] }), null, 'a total that is not money is never written into a message');
+});
+
+test('K17 customer addresses: only a server id opens a customer; anything else is page not found', () => {
+  assert.equal(parseRoute('#/customers'), 'customers');
+  assert.equal(parseRoute(`#/customers/${CID}`), 'customer');
+  for (const bad of ['#/customers/', '#/customers/abc', `#/customers/${CID}/x`, `#/customers/${CID.toUpperCase()}`]) assert.equal(parseRoute(bad), 'notfound', bad);
+  assert.equal(customerIdFromHash(`#/customers/${CID}`), CID);
+  assert.equal(customerIdFromHash('#/customers/abc'), null);
+  assert.equal(customerHref(CID), `#/customers/${CID}`);
+  assert.equal(customerHref('x'), '#/customers');
+  assert.equal(hrefFor('customers'), '#/customers');
+});
+
+test('K18 the Customers menu needs customers.manage, and customer errors are worded for the customer record', () => {
+  assert.equal(NAV.find((n) => n.route === 'customers')?.needs, 'customers.manage');
+  assert.equal(visibleNav(session({ caps: ['customers.manage'] })).some((n) => n.route === 'customers'), true);
+  assert.equal(visibleNav(session({ caps: ['reports.view'] })).some((n) => n.route === 'customers'), false, 'seeing reports is not managing customers');
+  assert.equal(customerError('error', 'ADDRESS_REQUIRED'), 'Write the billing address. It is printed on every invoice.');
+  assert.equal(actionError('error', 'ADDRESS_REQUIRED'), 'The business address in Settings is not complete.', 'the document wording is unchanged');
+  assert.ok(customerError('error', 'PHONE_INVALID').startsWith('The phone number is not valid.'));
+  assert.equal(customerError('offline', null), actionError('offline', null));
+  assert.equal(customerError('denied', 'CAPABILITY_DENIED'), 'You do not have permission to do this.');
+  assert.equal(customerError('error', 'CUSTOMER_NOT_FOUND'), 'The customer could not be found.');
+});
+
+test('K19 customer answers from the server are checked: money must be whole kobo text, a missing balance stays null (never zero), bad rows are refused', () => {
+  const row = { id: CID, name: 'Adaeze', phone: '+2348031112222', email: null, contact_person: null, open_invoices: 2, owed: '700000', overdue: '400000' };
+  assert.deepEqual(parseCustomerPage({ total: 1, limit: 20, offset: 0, items: [row] })?.items[0], { id: CID, name: 'Adaeze', phone: '+2348031112222', email: null, contactPerson: null, openInvoices: 2, owed: '700000', overdue: '400000' });
+  for (const bad of [{ ...row, owed: 700000 }, { ...row, owed: '-5' }, { ...row, overdue: null }, { ...row, open_invoices: 'x' }, { ...row, name: null }, { ...row, phone: 5 }]) assert.equal(parseCustomerPage({ total: 1, limit: 20, offset: 0, items: [bad] }), null);
+  const cust = { id: CID, name: 'Adaeze', billing_address: '45 Sample Street', contact_person: null, phone: null, email: null, notes: null };
+  const inv = { invoice_id: CID, number: 'INV-1', due_date: null, balance: '300', days_over: 0, overdue: false };
+  const full = parseCustomerOverview({ customer: cust, balance: { owed: '300', overdue: '0', open_invoices: 1, invoices: [inv] } });
+  assert.deepEqual(full?.balance, { owed: '300', overdue: '0', openInvoices: 1, invoices: [{ invoiceId: CID, number: 'INV-1', dueDate: null, balance: '300', daysOver: 0, overdue: false }] });
+  assert.equal(parseCustomerOverview({ customer: cust, balance: null })?.balance, null);
+  assert.equal(parseCustomerOverview({ customer: cust }), null, 'a missing balance field is not the same as a hidden one');
+  assert.equal(parseCustomerOverview({ customer: { ...cust, billing_address: null }, balance: null }), null);
+  for (const bad of [{ owed: '300', overdue: '0', open_invoices: 1, invoices: [{ ...inv, balance: 300 }] }, { owed: '-1', overdue: '0', open_invoices: 0, invoices: [] }, { owed: '1', overdue: '0', open_invoices: 0, invoices: [{ ...inv, overdue: 'x' }] }, { owed: '1', overdue: '0', open_invoices: 0 }]) assert.equal(parseCustomerOverview({ customer: cust, balance: bad }), null);
+  assert.equal(parseCustomerId(CID), CID); assert.equal(parseCustomerId('x'), null); assert.equal(parseCustomerId(null), null);
 });
