@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { useApp } from '../state/session.tsx';
 import { useQuery } from '../state/query.ts';
+import { useStepUp } from '../state/stepup.tsx';
 import { QueryView } from '../components/QueryView.tsx';
 import { Modal } from '../components/Modal.tsx';
 import { SharePanel } from './DocumentActions.tsx';
@@ -28,6 +29,7 @@ type Resolved = Exclude<PaymentMode, { kind: 'pick' }>;
 
 function PaymentForm({ mode, canConfirmNow, onBusy, onClose, onDone, onConfirmed }: { mode: Resolved; canConfirmNow: boolean; onBusy: (b: boolean) => void; onClose: () => void; onDone: (message: string) => void; onConfirmed: (c: Confirmation) => void }) {
   const { rpc, expire } = useApp();
+  const { guard, prompt } = useStepUp();
   const { state, reload } = useQuery((signal) => rpc('list_open_invoices', { p_customer_id: mode.customerId }, parseOpenInvoices, signal), [rpc, mode.customerId]);
   const today = lagosDay(Date.now());
   const key = useRef(crypto.randomUUID());
@@ -98,7 +100,8 @@ function PaymentForm({ mode, canConfirmNow, onBusy, onClose, onDone, onConfirmed
     }
     if (!showAlloc || id === null) { setBusy(false); onDone(`Payment of ${naira(amount)} recorded. It waits for the Owner to confirm.`); return; }
     const { rows } = readRows(invoices);
-    const c = await rpc('confirm_payment', { p_payment_id: id, p_allocations: rows.map((x) => ({ invoice_id: x.invoiceId, cash_kobo: x.cash, wht_kobo: x.wht })), p_note: note.trim() }, parseConfirmed);
+    const payId = id;
+    const c = await guard(() => rpc('confirm_payment', { p_payment_id: payId, p_allocations: rows.map((x) => ({ invoice_id: x.invoiceId, cash_kobo: x.cash, wht_kobo: x.wht })), p_note: note.trim() }, parseConfirmed));;
     if (!alive.current) return;
     setBusy(false);
     if (c.ok) { onConfirmed({ message: `Payment of ${naira(amount)} confirmed. Receipt ${c.data.receiptNumber} was issued.`, receiptId: c.data.receiptId, receiptNumber: c.data.receiptNumber }); return; }
@@ -106,6 +109,7 @@ function PaymentForm({ mode, canConfirmNow, onBusy, onClose, onDone, onConfirmed
   }
 
   return (
+    <>
     <QueryView state={state} onRetry={reload} isEmpty={() => false} empty="">
       {(invoices) => {
         const problem = showAlloc ? problemFor(invoices) : null;
@@ -179,6 +183,8 @@ function PaymentForm({ mode, canConfirmNow, onBusy, onClose, onDone, onConfirmed
         );
       }}
     </QueryView>
+    {prompt}
+    </>
   );
 }
 
