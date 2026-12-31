@@ -76,7 +76,7 @@ export const ACTION_ERRORS: Record<string, string> = {
 };
 export const actionError = (kind: string, code: string | null): string => {
   if (kind === 'offline') return 'You are offline. Connect to the internet and try again.';
-  if (kind === 'mfa') return 'This needs a fresh sign-in with your code. Sign out, sign in again and retry.';
+  if (kind === 'mfa') return 'This needs your authenticator code, and it was not confirmed. Try again and enter the code when it is asked for.';
   if (kind === 'blocked') return 'Your subscription does not allow changes right now.';
   if (code !== null && ACTION_ERRORS[code] !== undefined) return ACTION_ERRORS[code]!;
   if (kind === 'denied') return ACTION_ERRORS.CAPABILITY_DENIED!;
