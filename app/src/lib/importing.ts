@@ -96,7 +96,6 @@ const IMPORT_ERRORS: Record<string, string> = {
 };
 
 export function importError(kind: string, code: string | null): string {
-  if (kind === 'mfa') return 'This needs a fresh sign-in with your code. Sign out, sign in again, choose the file again and import. The file is not kept when you sign out.';
   if ((kind === 'error' || kind === 'invalid') && code !== null && IMPORT_ERRORS[code] !== undefined) return IMPORT_ERRORS[code]!;
   return actionError(kind, code);
 }
