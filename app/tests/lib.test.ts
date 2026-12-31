@@ -13,6 +13,7 @@ import { ALLOCATION_WORDS, checkAllocation, koboToInput, leftToPlace, nairaToKob
 import { csvProblem, errorReportCsv, importError, neutraliseCell, problemLines, rowReason, sourceName } from '../src/lib/importing.ts';
 import { parseCustomerCsv } from '../../web/import/customer-csv.js';
 import { EMPTY_FIELDS, fieldsProblem, fieldsToArgs, ngPhone, reminderText, sameCustomer, telHref, whatsappTo } from '../src/lib/customers.ts';
+import { codeMessage, isSixDigits } from '../src/lib/stepup.ts';
 import { expiryFromDays, requestPdfLink, shareUrl, whatsappShare } from '../src/lib/share.ts';
 import { readConfig } from '../src/config.ts';
 
@@ -312,7 +313,7 @@ test('K5 action errors are plain words; a code with no words is shown, not hidde
   assert.equal(actionError('denied', null), 'You do not have permission to do this.');
   assert.equal(actionError('error', 'SOMETHING_NEW'), 'The server refused this (SOMETHING_NEW).');
   assert.equal(actionError('error', null), 'That did not work. Try again.');
-  assert.match(actionError('offline', null), /offline/); assert.match(actionError('mfa', 'MFA_REQUIRED'), /sign in again/); assert.match(actionError('blocked', 'ACCESS_READ_ONLY'), /subscription/);
+  assert.match(actionError('offline', null), /offline/); assert.match(actionError('mfa', 'MFA_REQUIRED'), /authenticator code/); assert.match(actionError('blocked', 'ACCESS_READ_ONLY'), /subscription/);
 });
 
 test('K6 the PDF link call: sends the bearer and id, accepts only an https link, and names each refusal', async () => {
@@ -547,7 +548,7 @@ test('K23 source names and import errors: control characters never travel, long 
   assert.equal(sourceName('x'.repeat(300))?.length, 200);
   assert.ok(importError('error', 'IMPORT_CHANGED').startsWith('The customers changed since the preview was made'));
   assert.ok(importError('error', 'REVERSAL_BLOCKED').startsWith('Some of these customers already have an invoice or a payment'));
-  assert.ok(importError('mfa', 'MFA_REQUIRED').includes('choose the file again'));
+  assert.ok(importError('mfa', 'MFA_REQUIRED').includes('authenticator code'));
   assert.equal(importError('offline', null), actionError('offline', null));
   assert.equal(importError('denied', 'CAPABILITY_DENIED'), 'You do not have permission to do this.');
   assert.equal(importError('error', 'SURPRISE_CODE'), 'The server refused this (SURPRISE_CODE).');
@@ -572,4 +573,13 @@ test('K24 import answers from the server are checked: counts must add up, every 
   assert.deepEqual(parseImportBatches([]), []);
   for (const bad of [{ ...b, status: 'gone' }, { ...b, skipped: 'x' }, { ...b, row_count: 'x' }, { ...b, id: null }]) assert.equal(parseImportBatches([bad]), null);
   assert.equal(parseImportBatches({}), null);
+});
+
+test('K25 the code step: only six digits pass; every outcome has words, and only success has none', () => {
+  for (const ok of ['123456', '000000']) assert.equal(isSixDigits(ok), true);
+  for (const bad of ['', '12345', '1234567', '12345a', ' 12345', '12 456', '١٢٣٤٥٦', '123456\n']) assert.equal(isSixDigits(bad), false, JSON.stringify(bad));
+  assert.equal(codeMessage('ok'), null);
+  for (const o of ['bad_code', 'offline', 'no_factor', 'error'] as const) assert.ok((codeMessage(o) ?? '').length > 10, o);
+  assert.match(codeMessage('bad_code') ?? '', /not right/);
+  assert.match(codeMessage('offline') ?? '', /offline/);
 });
