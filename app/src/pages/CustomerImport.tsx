@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { ChangeEvent, FormEvent } from 'react';
 import { useApp } from '../state/session.tsx';
+import { useStepUp } from '../state/stepup.tsx';
 import { useQuery } from '../state/query.ts';
 import { QueryView } from '../components/QueryView.tsx';
 import { Modal } from '../components/Modal.tsx';
@@ -43,6 +44,7 @@ function Report({ preview, picked }: { preview: ImportPreview; picked: Picked })
 
 function ReverseDialog({ batch, onBusy, onClose, onDone }: { batch: ImportBatch; onBusy: (b: boolean) => void; onClose: () => void; onDone: (message: string) => void }) {
   const { rpc, expire } = useApp();
+  const { guard, prompt } = useStepUp();
   const [reason, setReason] = useState('');
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState('');
@@ -54,7 +56,7 @@ function ReverseDialog({ batch, onBusy, onClose, onDone }: { batch: ImportBatch;
     if (busy) return;
     if (reason.trim().length < 3) { setFailed('Write the reason, between 3 and 500 characters.'); return; }
     setBusy(true); setFailed('');
-    const r = await rpc('reverse_customer_import', { p_batch_id: batch.id, p_reason: reason.trim() }, parseImportReversed);
+    const r = await guard(() => rpc('reverse_customer_import', { p_batch_id: batch.id, p_reason: reason.trim() }, parseImportReversed));
     if (!alive.current) return;
     setBusy(false);
     if (r.ok) { onDone(`The import was undone. ${plural(r.data.deleted, 'customer was', 'customers were')} removed.`); return; }
@@ -62,6 +64,7 @@ function ReverseDialog({ batch, onBusy, onClose, onDone }: { batch: ImportBatch;
     setFailed(importError(r.kind, r.code));
   }
   return (
+    <>
     <form onSubmit={(e) => void submit(e)}>
       <p>This removes the {plural(batch.importedCount, 'customer', 'customers')} added by {batch.sourceName ?? 'this import'}. It works only if none of them has an invoice or a payment yet. It cannot be repeated.</p>
       <label htmlFor="rev-reason">Reason (kept in the record)</label>
@@ -72,6 +75,8 @@ function ReverseDialog({ batch, onBusy, onClose, onDone }: { batch: ImportBatch;
         <button className="btn" type="button" disabled={busy} onClick={onClose}>Cancel</button>
       </p>
     </form>
+    {prompt}
+    </>
   );
 }
 
@@ -108,6 +113,7 @@ function History({ writable, refreshKey, onNotice }: { writable: boolean; refres
 // Step 2: import; the server refuses unless the rows are the ones previewed. A bad import can be undone as a unit while none of its customers is used.
 export function CustomerImport() {
   const { session, rpc, expire } = useApp();
+  const { guard, prompt } = useStepUp();
   const [picked, setPicked] = useState<Picked | null>(null);
   const [preview, setPreview] = useState<ImportPreview | null>(null);
   const [problem, setProblem] = useState('');
@@ -148,7 +154,8 @@ export function CustomerImport() {
     if (phase !== 'idle' || picked === null || preview === null || preview.ok === 0) return;
     const mine = turn.current;
     setPhase('importing'); setProblem('');
-    const r = await rpc('commit_customer_import', { p_rows: picked.rows, p_expected_hash: preview.hash, p_source_name: sourceName(picked.fileName) }, parseImportCommitted);
+    const { rows, fileName } = picked; const { hash } = preview;
+    const r = await guard(() => rpc('commit_customer_import', { p_rows: rows, p_expected_hash: hash, p_source_name: sourceName(fileName) }, parseImportCommitted));
     if (mine !== turn.current) return;
     setPhase('idle');
     if (r.ok) {
@@ -175,6 +182,7 @@ export function CustomerImport() {
         </>
       )}
       <p className="banner danger" role="alert" hidden={problem === ''}>{problem}</p>
+      {prompt}
       {phase === 'previewing' && <p className="state" role="status">{'Checking every row\u2026'}</p>}
       {picked !== null && preview !== null && (
         <>
@@ -194,7 +202,7 @@ export function CustomerImport() {
               {phase === 'importing' ? 'Importing\u2026' : preview.ok === 0 ? 'Nothing to import' : `Import ${plural(preview.ok, 'customer', 'customers')}`}
             </button>
           </p>
-          <p className="hint">Importing asks for a recent sign-in with your code. If it says so, sign in again and choose the file again.</p>
+          <p className="hint">Importing asks for the 6-digit code from your authenticator app. If a box appears, type the code and the import continues by itself.</p>
         </>
       )}
       <History writable={writable} refreshKey={refresh} onNotice={setNotice} />
