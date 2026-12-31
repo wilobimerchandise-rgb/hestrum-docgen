@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { useApp } from '../state/session.tsx';
 import { useQuery } from '../state/query.ts';
+import { useStepUp } from '../state/stepup.tsx';
 import { QueryView } from '../components/QueryView.tsx';
 import { Modal } from '../components/Modal.tsx';
 import { documentActions } from '../lib/caps.ts';
@@ -18,7 +19,7 @@ export type Subject = Pick<DocDetail, 'id' | 'docType' | 'number' | 'status'>;
 const STATE_WORDS: Record<string, string> = { active: 'Working', expired: 'Expired', revoked: 'Turned off' };
 
 // The customer link. The token comes back once from the server and is held only in this panel's memory: closing the panel forgets it.
-function SharePanel({ d, onClose }: { d: Subject; onClose: () => void }) {
+export function SharePanel({ d, onClose }: { d: Subject; onClose: () => void }) {
   const { rpc, config, expire } = useApp();
   const { state, reload } = useQuery((signal) => rpc('list_share_links', { p_document_id: d.id }, parseShareLinks, signal), [rpc, d.id]);
   const [days, setDays] = useState('30');
@@ -123,8 +124,10 @@ export function DocumentActions({ d, onChanged, only, who }: { d: Subject; onCha
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState('');
   const [pdf, setPdf] = useState<{ url: string; filename: string } | null>(null);
+  const { guard, prompt, asking } = useStepUp();
   const alive = useRef(true);
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
+  useEffect(() => { if (asking) setOpen(null); }, [asking]);
 
   if (session === null) return null;
   const actions = documentActions(session, d).filter((a) => only === undefined || only.includes(a));
@@ -136,7 +139,7 @@ export function DocumentActions({ d, onChanged, only, who }: { d: Subject; onCha
   async function act<T>(fn: string, args: Record<string, unknown>, parse: (v: unknown) => T | null, message: (data: T) => string) {
     if (busy) return;
     setBusy(true); setFailed('');
-    const r = await rpc(fn, args, parse);
+    const r = await guard(() => rpc(fn, args, parse));
     if (!alive.current) return;
     setBusy(false);
     if (r.ok) { setOpen(null); onChanged(message(r.data)); return; }
@@ -161,6 +164,7 @@ export function DocumentActions({ d, onChanged, only, who }: { d: Subject; onCha
     <section aria-labelledby={compact ? undefined : 'actions-h'} aria-label={compact ? `Actions for ${name}` : undefined}>
       {!compact && <h2 id="actions-h">Actions</h2>}
       <p className="error" role="alert" hidden={failed === ''}>{failed}</p>
+      {prompt}
       <p className="row">
         {actions.includes('submit') && <button className="btn primary" type="button" disabled={busy} onClick={() => void act('submit_document', { p_id: d.id }, () => true, () => 'Submitted. It now waits for approval.')}>Submit for approval</button>}
         {actions.includes('approve') && <button className="btn primary" type="button" disabled={busy} aria-label={spoken('Approve and issue')} onClick={() => setOpen('approve')}>Approve and issue</button>}
