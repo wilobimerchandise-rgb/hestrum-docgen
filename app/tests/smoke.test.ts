@@ -39,12 +39,12 @@ after(async () => { await browser.close(); server.closeAllConnections(); await n
 interface Cloud {
   owner: boolean; caps: string[]; mode: 'full' | 'read_only' | 'blocked'; bannerShow: boolean; graceEnds: string | null; sessionStatus: number;
   docs: Array<Record<string, unknown>>; waybills: Array<Record<string, unknown>>; attention: Array<Record<string, unknown>>; alerts: Array<Record<string, unknown>>;
-  details: Record<string, unknown>; detailFails: number; actionFail: string | null; confirmFail: string | null; customers: Array<Record<string, unknown>>; pending: Array<Record<string, unknown>>; customerRows: Array<Record<string, unknown>>; overviews: Record<string, unknown>; createFail: string | null; batches: Array<Record<string, unknown>>; commitFail: string | null; reverseFail: string | null; openInvoices: Array<Record<string, unknown>>; links: Array<Record<string, unknown>>; pdfStatus: number; listFails: number; listStatus: number; offline: boolean; log: string[]; args: Array<{ fn: string; a: Record<string, unknown> }>;
+  details: Record<string, unknown>; detailFails: number; actionFail: string | null; confirmFail: string | null; mfaStale: boolean; customers: Array<Record<string, unknown>>; pending: Array<Record<string, unknown>>; customerRows: Array<Record<string, unknown>>; overviews: Record<string, unknown>; createFail: string | null; batches: Array<Record<string, unknown>>; commitFail: string | null; reverseFail: string | null; openInvoices: Array<Record<string, unknown>>; links: Array<Record<string, unknown>>; pdfStatus: number; listFails: number; listStatus: number; offline: boolean; log: string[]; args: Array<{ fn: string; a: Record<string, unknown> }>;
 }
 const doc = (i: number, over: Record<string, unknown> = {}) => ({ id: `d${i}`, doc_type: 'invoice', number: `INV-2026-${String(i).padStart(4, '0')}`, status: 'issued', customer: { id: 'c', name: `Customer ${i}` },
   issue_date: '2026-12-01', due_date: '2026-12-15', total: String(150000 * i), balance: String(50000 * i), payment_state: 'partially_paid', overdue: false, po_reference: null, created_by_name: 'Ada', ...over });
 const newCloud = (over: Partial<Cloud> = {}): Cloud => ({ owner: true, caps: ['reports.view'], mode: 'full', bannerShow: false, graceEnds: null, sessionStatus: 200,
-  docs: [doc(1), doc(2, { overdue: true })], waybills: [], attention: [], alerts: [], details: {}, detailFails: 0, actionFail: null, confirmFail: null, customers: [], pending: [], customerRows: [], overviews: {}, createFail: null, batches: [], commitFail: null, reverseFail: null, openInvoices: [], links: [], pdfStatus: 200, listFails: 0, listStatus: 400, offline: false, log: [], args: [], ...over });
+  docs: [doc(1), doc(2, { overdue: true })], waybills: [], attention: [], alerts: [], details: {}, detailFails: 0, actionFail: null, confirmFail: null, mfaStale: false, customers: [], pending: [], customerRows: [], overviews: {}, createFail: null, batches: [], commitFail: null, reverseFail: null, openInvoices: [], links: [], pdfStatus: 200, listFails: 0, listStatus: 400, offline: false, log: [], args: [], ...over });
 
 const json = (route: Route, body: unknown, status = 200) => route.fulfill({ status, headers: { ...CORS, 'content-type': 'application/json' }, body: JSON.stringify(body) });
 const tokenAnswer = () => ({ access_token: TOKEN, refresh_token: 'refresh-1', expires_in: 3600, user: { factors: [{ id: FACTOR, factor_type: 'totp', status: 'verified' }] } });
@@ -60,7 +60,7 @@ async function open(c: Cloud, width = 375): Promise<{ ctx: BrowserContext; page:
     c.log.push(p);
     if (p === '/auth/v1/token') { const b = JSON.parse(req.postData() ?? '{}') as { password?: string }; if (b.password === 'wrong') { await json(route, { error: 'invalid_grant' }, 400); return; } await json(route, tokenAnswer()); return; }
     if (p.endsWith('/challenge')) { await json(route, { id: CHALLENGE }); return; }
-    if (p.endsWith('/verify')) { const b = JSON.parse(req.postData() ?? '{}') as { code?: string }; await (b.code === '123456' ? json(route, tokenAnswer()) : json(route, { msg: 'bad' }, 422)); return; }
+    if (p.endsWith('/verify')) { const b = JSON.parse(req.postData() ?? '{}') as { code?: string }; if (b.code === '123456') c.mfaStale = false; await (b.code === '123456' ? json(route, tokenAnswer()) : json(route, { msg: 'bad' }, 422)); return; }
     if (p === '/functions/v1/pdf-link') {
       c.args.push({ fn: 'pdf-link', a: JSON.parse(req.postData() ?? '{}') as Record<string, unknown> });
       if (c.pdfStatus !== 200) { await json(route, { error: 'x' }, c.pdfStatus); return; }
@@ -89,6 +89,7 @@ async function open(c: Cloud, width = 375): Promise<{ ctx: BrowserContext; page:
       if (d === undefined) { await json(route, { code: 'P0001', message: 'DOCUMENT_NOT_FOUND' }, 400); return; }
       await json(route, d); return;
     }
+    if (c.mfaStale && ['approve_and_issue', 'return_document', 'void_document', 'confirm_payment', 'commit_customer_import', 'reverse_customer_import'].includes(fn)) { await json(route, { code: '42501', message: 'MFA_REQUIRED' }, 403); return; }
     if (['submit_document', 'approve_and_issue', 'return_document', 'void_document', 'create_share_link', 'revoke_share_link'].includes(fn) && c.actionFail !== null) {
       await json(route, { code: 'P0001', message: c.actionFail }, 400); return;
     }
@@ -1154,7 +1155,12 @@ test('A31 import mistakes: a bad file is refused in words before the server is a
     c.commitFail = 'MFA_REQUIRED';
     await pick(page, CSV);
     await page.getByRole('button', { name: 'Import 2 customers' }).click();
-    await page.getByText('This needs a fresh sign-in with your code.').waitFor();
+    await page.getByRole('heading', { name: 'Confirm it is you' }).waitFor();
+    await page.getByRole('button', { name: 'Cancel' }).click();
+    await page.getByText('This needs your authenticator code, and it was not confirmed.').waitFor();
+    assert.equal(await page.getByRole('heading', { name: 'Confirm it is you' }).count(), 0, 'the box closes on Cancel');
+    assert.equal(calls('commit_customer_import'), 2, 'Cancel does not repeat the import');
+    c.commitFail = null;
     await pick(page, 'name,billing_address,phone\nAda,1 Road,08000000000');
     assert.equal(await page.getByRole('button', { name: 'Nothing to import' }).isDisabled(), true);
   } finally { await ctx.close(); }
@@ -1202,5 +1208,59 @@ test('A32 earlier imports: listed with their result; undo asks for a reason, sen
     await dlg.getByRole('button', { name: 'Undo this import' }).click();
     await page.getByText('The import was undone. 2 customers were removed.').waitFor();
     assert.deepEqual(c.args.filter((x) => x.fn === 'reverse_customer_import').at(-1)?.a, { p_batch_id: BATCH1, p_reason: 'Wrong customers in the file' });
+  } finally { await ctx.close(); }
+});
+
+test('A33 enter your code again: a stale code asks for the code in a box, a wrong code repeats nothing, the right code repeats the action once; the same for approving, confirming a payment and undoing an import', async () => {
+  const wait = doc(1, { id: ID1, status: 'pending_approval', number: null, balance: null, payment_state: null, issue_date: null, due_date: '2026-12-30' });
+  const c = newCloud({ docs: [wait], details: { [ID1]: detailBase({ id: ID1, status: 'pending_approval', number: null }) }, pending: [PENDING()], openInvoices: OPEN }); const { ctx, page } = await open(c);
+  const calls = (fn: string) => c.args.filter((x) => x.fn === fn).length;
+  const box = page.getByRole('heading', { name: 'Confirm it is you' });
+  const enter = async (code: string) => { await page.getByLabel('Code', { exact: true }).fill(code); await page.getByRole('button', { name: 'Confirm and continue' }).click(); };
+  try {
+    await signIn(page);
+    // 1. Import
+    c.mfaStale = true;
+    await page.evaluate(() => { window.location.hash = '#/customers/import'; });
+    await pick(page, CSV);
+    await page.getByRole('button', { name: 'Import 2 customers' }).click();
+    await box.waitFor();
+    assert.equal(calls('commit_customer_import'), 1);
+    assert.equal(await page.getByLabel('Code', { exact: true }).evaluate((e) => e.closest('form')?.parentElement?.closest('form') === null), true, 'the box is never inside another form');
+    await enter('000000');
+    await page.getByText('That code is not right.').waitFor();
+    assert.equal(calls('commit_customer_import'), 1, 'a wrong code repeats nothing');
+    await enter('123456');
+    await page.getByText('Done. 2 customers were added').waitFor();
+    assert.equal(calls('commit_customer_import'), 2, 'the right code repeats the import once');
+    assert.equal(await box.count(), 0);
+    // 2. Approve
+    c.mfaStale = true;
+    await page.getByRole('link', { name: 'Approvals' }).click();
+    await page.getByRole('button', { name: /^Approve and issue: .* for Customer 1/ }).click();
+    await page.getByRole('dialog').getByRole('button', { name: 'Approve and issue' }).click();
+    await box.waitFor();
+    assert.equal(calls('approve_and_issue'), 1);
+    await enter('123456');
+    await page.waitForSelector('text=Approved and issued as INV-2026-0001.');
+    assert.equal(calls('approve_and_issue'), 2);
+    // 3. Confirm a payment: the payment is recorded nowhere twice
+    c.mfaStale = true;
+    await page.getByRole('link', { name: 'Payments' }).click();
+    await page.getByRole('button', { name: 'Confirm ₦1,000.50 from Adaeze Okafor Ventures' }).click();
+    const dlg = page.getByRole('dialog'); await dlg.getByText('Cash to this invoice').first().waitFor();
+    await dlg.getByRole('button', { name: /Fill in automatically/ }).click();
+    await dlg.getByLabel('How did you check the money?').fill('Bank app alert');
+    await dlg.getByRole('button', { name: 'Confirm payment' }).click();
+    await box.waitFor();
+    await dlg.getByRole('button', { name: 'Cancel' }).last().click();
+    await dlg.getByText('This needs your authenticator code, and it was not confirmed.').waitFor();
+    assert.equal(calls('confirm_payment'), 1);
+    await dlg.getByRole('button', { name: 'Confirm payment' }).click();
+    await box.waitFor();
+    await enter('123456');
+    await dlg.getByText('Receipt RCP-2026-0001 was issued.').waitFor();
+    assert.equal(calls('confirm_payment'), 3, 'one refused, one cancelled, one repeated after the code');
+    assert.equal(calls('record_payment'), 0);
   } finally { await ctx.close(); }
 });
