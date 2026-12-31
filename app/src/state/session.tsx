@@ -9,11 +9,14 @@ import type { Config } from '../config.ts';
 
 // The sign-in lives in memory only. It is never written to localStorage, sessionStorage or a cookie, so a reload asks for the password again and
 // nothing is left on a shared phone. Signing out, or the server refusing the token, clears everything the app holds.
+export type CodeOutcome = 'ok' | 'bad_code' | 'offline' | 'error' | 'no_factor';
 export type Phase = 'signed_out' | 'needs_code' | 'loading' | 'ready' | 'denied' | 'failed';
 
 interface Ctx {
   phase: Phase; session: Session | null; banner: Banner | null; online: boolean; rpc: Rpc; config: Config; message: string;
   signIn(email: string, password: string): Promise<void>; confirm(code: string): Promise<void>; signOut(): void; expire(): void;
+  /** Proves again, with a new authenticator code, that the person is here. Keeps the sign-in and the screen as they are. */
+  reverify(code: string): Promise<CodeOutcome>;
   /** The sign-in token for the one call that is not a database function (the PDF link). It is read from memory each time and never stored. */
   token(): Promise<string | null>;
 }
@@ -77,8 +80,14 @@ export function SessionProvider({ config, children }: { config: Config; children
   const signOut = useCallback(() => { wipe(); setPhase('signed_out'); setMessage(''); }, [wipe]);
   const expire = useCallback(() => { wipe(); setPhase('signed_out'); setMessage('Please sign in again.'); }, [wipe]);
 
+  const reverify = useCallback(async (code: string): Promise<CodeOutcome> => {
+    if (!auth.needsCode()) return 'no_factor';
+    const r = await auth.confirmCode(code);
+    return r.kind === 'ok' ? 'ok' : r.kind === 'bad_code' ? 'bad_code' : r.kind === 'offline' ? 'offline' : 'error';
+  }, [auth]);
+
   const token = useCallback(() => auth.accessToken(), [auth]);
-  const value = useMemo<Ctx>(() => ({ phase, session, banner, online, rpc, config, message, signIn, confirm, signOut, expire, token }),
-    [phase, session, banner, online, rpc, config, message, signIn, confirm, signOut, expire, token]);
+  const value = useMemo<Ctx>(() => ({ phase, session, banner, online, rpc, config, message, signIn, confirm, signOut, expire, reverify, token }),
+    [phase, session, banner, online, rpc, config, message, signIn, confirm, signOut, expire, reverify, token]);
   return <SessionContext.Provider value={value}>{children}</SessionContext.Provider>;
 }
